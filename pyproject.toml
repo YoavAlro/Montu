@@ -1,6 +1,6 @@
 [project]
 name = "montu"
-version = "0.7.1"
+version = "0.8.0"
 description = "Config-driven monitoring-spec engine: lints checked-in monitoring.yaml files against the code they pin, prints the monitoring estate, and optionally compiles and reconciles specs to configured providers."
 requires-python = ">=3.12"
 dependencies = [

@@ -62,6 +62,8 @@ _ACTIONABLE_ACTIONS = frozenset({"CREATE", "UPDATE", "RESET", "DISABLE", "DELETE
 _PROMQL_NAME_MATCHER_RE = re.compile(
     r"""__name__\s*(=~|!~|=|!=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`([^`]*)`)"""
 )
+_PROMQL_SELECTOR_BLOCK_RE = re.compile(r"""\{((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[^}])*)\}""")
+_PROMQL_RE2_ONLY_RE = re.compile(r"""\[\[:|\\[pP]\{|\(\?-""")
 
 
 class AlertsBackend(Protocol):
@@ -578,38 +580,61 @@ def _e2m_emitted_metric_names(e2m_raw: dict[str, Any], e2m_name: str) -> list[st
     return names
 
 
+def _eval_name_matcher(op: str, val: str, metric_name: str) -> bool:
+    """Conservatively check if a PromQL `__name__` matcher can match `metric_name`."""
+    if op == "=":
+        return val == metric_name
+    if op == "!=":
+        return val != metric_name
+    # PromQL uses RE2 syntax (e.g. [[:alpha:]], \p{...}); Python `re` parses POSIX classes
+    # silently as literal characters, so retain conservatively when RE2-only syntax appears.
+    if _PROMQL_RE2_ONLY_RE.search(val):
+        return True
+    try:
+        matched = re.fullmatch(val, metric_name) is not None
+    except re.error:
+        return True
+    return matched if op == "=~" else not matched
+
+
 def _promql_may_reference_metric(query: str, metric_name: str) -> bool:
-    """Conservative PromQL check: True if `query` directly or via `__name__` selector may read `metric_name`."""
+    """Conservative PromQL check: True unless `query` can be proven not to select `metric_name`."""
     if re.search(rf"(?<![A-Za-z0-9_:])({re.escape(metric_name)})(?![A-Za-z0-9_:])", query):
         return True
-    if "__name__" not in query:
-        return False
-    matches = list(_PROMQL_NAME_MATCHER_RE.finditer(query))
-    if not matches:
-        # Unparseable __name__ expression: cannot rule out dependency.
+
+    # Inspect every `{...}` label selector block (handles bare `{region="us"}` and `{__name__=~"..."}`).
+    for sel_match in _PROMQL_SELECTOR_BLOCK_RE.finditer(query):
+        start = sel_match.start()
+        body = sel_match.group(1)
+        prev_idx = start - 1
+        while prev_idx >= 0 and query[prev_idx].isspace():
+            prev_idx -= 1
+        has_metric_prefix = prev_idx >= 0 and bool(re.match(r"[A-Za-z0-9_:]", query[prev_idx]))
+
+        if "__name__" in body:
+            name_matchers = list(_PROMQL_NAME_MATCHER_RE.finditer(body))
+            if not name_matchers:
+                return True
+            # All __name__ matchers in one selector are ANDed; if every one can match, retain.
+            if all(
+                _eval_name_matcher(
+                    m.group(1),
+                    next(g for g in m.groups()[1:] if g is not None)
+                    .replace('\\"', '"')
+                    .replace("\\'", "'")
+                    .replace("\\\\", "\\"),
+                    metric_name,
+                )
+                for m in name_matchers
+            ):
+                return True
+        elif not has_metric_prefix:
+            # Bare label-only selector like `{region="us"}` has no __name__ filter and can match any metric.
+            return True
+
+    # Fallback: if `__name__` appeared outside a parsed selector block, retain conservatively.
+    if "__name__" in query and not _PROMQL_SELECTOR_BLOCK_RE.search(query):
         return True
-    for match in matches:
-        op = match.group(1)
-        raw_val = next(g for g in match.groups()[1:] if g is not None)
-        val = raw_val.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
-        if op == "=":
-            if val == metric_name:
-                return True
-        elif op == "!=":
-            if val != metric_name:
-                return True
-        elif op == "=~":
-            try:
-                if re.fullmatch(val, metric_name) is not None:
-                    return True
-            except re.error:
-                return True
-        elif op == "!~":
-            try:
-                if re.fullmatch(val, metric_name) is None:
-                    return True
-            except re.error:
-                return True
     return False
 
 
@@ -1619,6 +1644,7 @@ def execute_plan(
 
     outcome = copy.deepcopy(plan)
     results: list[str] = []
+    applied_mutations: list[str] = []
 
     # Phase 1: Events2Metrics CREATE / UPDATE / RESET
     for idx, change in enumerate(plan.e2m_changes):
@@ -1627,25 +1653,27 @@ def execute_plan(
         if e2m_backend is None:
             raise PartialApplyError(
                 f"Events2Metrics backend required to {change.action} {change.name!r}",
-                applied=list(results),
+                applied=list(applied_mutations),
                 failed_name=change.name,
             )
         try:
             if change.action == "CREATE":
                 created = e2m_backend.create_e2m(change.payload)
                 outcome.e2m_changes[idx].alert_id = created.id
-                results.append(f"CREATED  [E2M] {change.name} (id={created.id})")
+                line = f"CREATED  [E2M] {change.name} (id={created.id})"
             elif change.action == "RESET":
                 updated = e2m_backend.replace_e2m(change.alert_id, change.payload)
-                results.append(f"RESET    [E2M] {change.name} (id={updated.id or change.alert_id})")
+                line = f"RESET    [E2M] {change.name} (id={updated.id or change.alert_id})"
             else:
                 updated = e2m_backend.replace_e2m(change.alert_id, change.payload)
-                results.append(f"UPDATED  [E2M] {change.name} (id={updated.id or change.alert_id})")
+                line = f"UPDATED  [E2M] {change.name} (id={updated.id or change.alert_id})"
+            results.append(line)
+            applied_mutations.append(line)
         except Exception as exc:
             raise PartialApplyError(
                 f"failed during {change.action} of E2M {change.name!r} "
-                f"({len(results)} prior change(s) succeeded): {exc}",
-                applied=list(results),
+                f"({len(applied_mutations)} prior change(s) succeeded): {exc}",
+                applied=list(applied_mutations),
                 failed_name=change.name,
             ) from exc
 
@@ -1662,7 +1690,7 @@ def execute_plan(
         if slo_backend is None:
             raise PartialApplyError(
                 f"SLO backend required to {change.action} {change.name!r}",
-                applied=list(results),
+                applied=list(applied_mutations),
                 failed_name=change.name,
             )
         # If an approved SLO RESET depends on newly created E2M rules, wait for data before switching.
@@ -1695,10 +1723,14 @@ def execute_plan(
                     raise
                 created_slo_ids[change.name] = created.id
                 outcome.slo_changes[idx].alert_id = created.id
-                results.append(f"CREATED  [SLO] {change.name} (id={created.id})")
+                line = f"CREATED  [SLO] {change.name} (id={created.id})"
+                results.append(line)
+                applied_mutations.append(line)
             elif change.action == "UPDATE":
                 updated = slo_backend.replace_slo(change.alert_id, change.payload)
-                results.append(f"UPDATED  [SLO] {change.name} (id={updated.id or change.alert_id})")
+                line = f"UPDATED  [SLO] {change.name} (id={updated.id or change.alert_id})"
+                results.append(line)
+                applied_mutations.append(line)
             elif change.action == "RESET":
                 try:
                     updated = slo_backend.replace_slo(change.alert_id, change.payload)
@@ -1715,15 +1747,17 @@ def execute_plan(
                         results.append(f"PENDING  [SLO] {change.name} — {detail}")
                         continue
                     raise
-                results.append(
+                line = (
                     f"RESET    [SLO] {change.name} (id={updated.id or change.alert_id}) "
                     "(new revision; error budget reset)"
                 )
+                results.append(line)
+                applied_mutations.append(line)
         except Exception as exc:
             raise PartialApplyError(
                 f"failed during {change.action} of SLO {change.name!r} "
-                f"({len(results)} prior change(s) succeeded): {exc}",
-                applied=list(results),
+                f"({len(applied_mutations)} prior change(s) succeeded): {exc}",
+                applied=list(applied_mutations),
                 failed_name=change.name,
             ) from exc
 
@@ -1740,18 +1774,20 @@ def execute_plan(
                         outcome.changes[idx].action = "UPDATE"
                         outcome.changes[idx].alert_id = updated.id or change.alert_id
                         outcome.changes[idx].detail = f"linked to newly created SLO {resolved_id}"
-                        results.append(f"UPDATED  {change.name} (id={updated.id or change.alert_id})")
+                        line = f"UPDATED  {change.name} (id={updated.id or change.alert_id})"
                     else:
                         created = backend.create_alert(payload)
                         outcome.changes[idx].action = "CREATE"
                         outcome.changes[idx].alert_id = created.id
                         outcome.changes[idx].detail = f"linked to newly created SLO {resolved_id}"
-                        results.append(f"CREATED  {change.name} (id={created.id})")
+                        line = f"CREATED  {change.name} (id={created.id})"
+                    results.append(line)
+                    applied_mutations.append(line)
                 except Exception as exc:
                     raise PartialApplyError(
                         f"failed during CREATE of SLO alert {change.name!r} "
-                        f"({len(results)} prior change(s) succeeded): {exc}",
-                        applied=list(results),
+                        f"({len(applied_mutations)} prior change(s) succeeded): {exc}",
+                        applied=list(applied_mutations),
                         failed_name=change.name,
                     ) from exc
             else:
@@ -1764,24 +1800,35 @@ def execute_plan(
                 results.append(f"PENDING  {change.name} — {reason}")
             continue
 
+        # Defer CREATE/UPDATE of alerts whose parent SLO reset was deferred so they do not
+        # go live against the old SLO revision.
+        if change.action in ("CREATE", "UPDATE") and change.slo_name and change.slo_name in deferred_slos:
+            reason = f"deferred until SLO {change.slo_name!r} reset completes"
+            outcome.changes[idx].action = "PENDING"
+            outcome.changes[idx].detail = reason
+            results.append(f"PENDING  {change.name} — {reason}")
+            continue
+
         if change.action not in ("CREATE", "UPDATE", "DISABLE"):
             continue
         try:
             if change.action == "CREATE":
                 created = backend.create_alert(change.payload)
                 outcome.changes[idx].alert_id = created.id
-                results.append(f"CREATED  {change.name} (id={created.id})")
+                line = f"CREATED  {change.name} (id={created.id})"
             elif change.action == "UPDATE":
                 updated = backend.replace_alert(change.alert_id, change.payload)
-                results.append(f"UPDATED  {change.name} (id={updated.id or change.alert_id})")
-            elif change.action == "DISABLE":
+                line = f"UPDATED  {change.name} (id={updated.id or change.alert_id})"
+            else:
                 backend.replace_alert(change.alert_id, change.payload)
-                results.append(f"DISABLED {change.name} (id={change.alert_id})")
+                line = f"DISABLED {change.name} (id={change.alert_id})"
+            results.append(line)
+            applied_mutations.append(line)
         except Exception as exc:
             raise PartialApplyError(
                 f"failed during {change.action} of {change.name!r} "
-                f"({len(results)} prior change(s) succeeded): {exc}",
-                applied=list(results),
+                f"({len(applied_mutations)} prior change(s) succeeded): {exc}",
+                applied=list(applied_mutations),
                 failed_name=change.name,
             ) from exc
 
@@ -1792,17 +1839,19 @@ def execute_plan(
         if slo_backend is None:
             raise PartialApplyError(
                 f"SLO backend required to DELETE {change.name!r}",
-                applied=list(results),
+                applied=list(applied_mutations),
                 failed_name=change.name,
             )
         try:
             slo_backend.delete_slo(change.alert_id)
-            results.append(f"DELETED  [SLO] {change.name} (id={change.alert_id})")
+            line = f"DELETED  [SLO] {change.name} (id={change.alert_id})"
+            results.append(line)
+            applied_mutations.append(line)
         except Exception as exc:
             raise PartialApplyError(
                 f"failed during DELETE of SLO {change.name!r} "
-                f"({len(results)} prior change(s) succeeded): {exc}",
-                applied=list(results),
+                f"({len(applied_mutations)} prior change(s) succeeded): {exc}",
+                applied=list(applied_mutations),
                 failed_name=change.name,
             ) from exc
 
@@ -1812,17 +1861,19 @@ def execute_plan(
         if e2m_backend is None:
             raise PartialApplyError(
                 f"Events2Metrics backend required to DELETE {change.name!r}",
-                applied=list(results),
+                applied=list(applied_mutations),
                 failed_name=change.name,
             )
         try:
             e2m_backend.delete_e2m(change.alert_id)
-            results.append(f"DELETED  [E2M] {change.name} (id={change.alert_id})")
+            line = f"DELETED  [E2M] {change.name} (id={change.alert_id})"
+            results.append(line)
+            applied_mutations.append(line)
         except Exception as exc:
             raise PartialApplyError(
                 f"failed during DELETE of E2M {change.name!r} "
-                f"({len(results)} prior change(s) succeeded): {exc}",
-                applied=list(results),
+                f"({len(applied_mutations)} prior change(s) succeeded): {exc}",
+                applied=list(applied_mutations),
                 failed_name=change.name,
             ) from exc
 

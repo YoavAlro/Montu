@@ -1679,7 +1679,11 @@ def _format_e2m_name(
                 f"missing field {exc} required by [providers.coralogix.slo] e2m_name_template",
                 spec_path=spec_path,
             ) from exc
-        return sanitize_e2m_name(raw)[:_E2M_NAME_MAX_LEN]
+        if "{filter_hash}" in settings.slo.e2m_name_template:
+            return sanitize_e2m_name(raw)[:_E2M_NAME_MAX_LEN]
+        suffix = f"_{filter_hash}"
+        prefix = sanitize_e2m_name(raw)[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
+        return f"{prefix}{suffix}"
     suffix = f"_{stream}_{filter_hash}"
     prefix = sanitize_e2m_name(slo_name)[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
     return f"{prefix}{suffix}"

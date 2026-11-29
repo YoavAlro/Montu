@@ -27,6 +27,14 @@ class SubsystemFilter:
     operation: str
 
 
+_E2M_SUBSYSTEM_PREFIX = {
+    "LOG_FILTER_OPERATION_TYPE_IS_OR_UNSPECIFIED": "",
+    "LOG_FILTER_OPERATION_TYPE_STARTS_WITH": "filter:startsWith:",
+    "LOG_FILTER_OPERATION_TYPE_ENDS_WITH": "filter:endsWith:",
+    "LOG_FILTER_OPERATION_TYPE_INCLUDES": "filter:contains:",
+}
+
+
 @dataclass(frozen=True)
 class SimpleLogFilter:
     lucene_query: str
@@ -45,6 +53,30 @@ class SimpleLogFilter:
                     "severities": [],
                 },
             }
+        }
+
+    def to_e2m_logs_query(
+        self,
+        *,
+        default_subsystem: str = "",
+        application_filters: tuple[str, ...] = (),
+    ) -> dict:
+        """Render as Coralogix Events2Metrics v2 `logsQuery`."""
+        sub_filters: list[str] = []
+        for item in self.subsystems:
+            prefix = _E2M_SUBSYSTEM_PREFIX.get(item.operation)
+            if prefix is None:
+                raise CompileError(
+                    f"unsupported subsystem filter operation {item.operation!r} for Events2Metrics"
+                )
+            sub_filters.append(f"{prefix}{item.value}")
+        if not sub_filters and default_subsystem:
+            sub_filters = [default_subsystem]
+        return {
+            "lucene": self.lucene_query,
+            "applicationnameFilters": list(application_filters),
+            "subsystemnameFilters": sorted(sub_filters),
+            "severityFilters": [],
         }
 
 

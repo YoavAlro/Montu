@@ -39,14 +39,29 @@ def main(argv: list[str] | None = None) -> int:
     plan_parser.add_argument(
         "--fail-on-drift",
         action="store_true",
-        help="exit 3 when any CREATE / UPDATE / DISABLE is planned",
+        help="exit 3 when any CREATE / UPDATE / RESET / DISABLE / DELETE is planned",
+    )
+    plan_parser.add_argument(
+        "--prune-orphans",
+        action="store_true",
+        help="preview deleting orphaned managed SLOs and Events2Metrics rules",
     )
 
-    apply_parser = sub.add_parser("apply", help="reconcile live provider alerts to match specs")
+    apply_parser = sub.add_parser("apply", help="reconcile live provider alerts and SLOs to match specs")
     apply_parser.add_argument(
         "--allow-mass-disable",
         action="store_true",
-        help="permit disabling more orphaned managed alerts than max_auto_disable",
+        help="permit disabling/deleting more orphaned managed resources than max_auto_disable",
+    )
+    apply_parser.add_argument(
+        "--allow-slo-reset",
+        action="store_true",
+        help="permit SLO SLI/target/timeFrame changes that start a new revision and reset error budget",
+    )
+    apply_parser.add_argument(
+        "--prune-orphans",
+        action="store_true",
+        help="delete orphaned managed SLOs and Events2Metrics rules (never deleted by default)",
     )
 
     args = parser.parse_args(argv)
@@ -74,8 +89,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             return run_render(config, only_render)
         if args.command == "plan":
-            return run_plan(config, fail_on_drift=args.fail_on_drift)
-        return run_apply(config, allow_mass_disable=args.allow_mass_disable)
+            return run_plan(
+                config,
+                fail_on_drift=args.fail_on_drift,
+                prune_orphans=args.prune_orphans,
+            )
+        return run_apply(
+            config,
+            allow_mass_disable=args.allow_mass_disable,
+            allow_slo_reset=args.allow_slo_reset,
+            prune_orphans=args.prune_orphans,
+        )
 
     only = (
         [os.path.relpath(os.path.abspath(p), root) for p in args.paths] if args.paths else None

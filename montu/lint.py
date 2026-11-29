@@ -24,6 +24,68 @@ from montu.repo import (
 )
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_WHOLE_HOURS_RE = re.compile(r"^([1-9]\d*)h$")
+_E2M_TARGET_LABEL_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
+_E2M_LABEL_MAX_LEN = 255
+_SLO_TIMESLICE_PER_HOUR: dict[str, int] = {"1m": 60, "5m": 12}
+
+SLO_BUDGETING_METHODS = ("occurrences", "timeslices")
+SLO_TIME_WINDOWS = ("1d", "7d", "14d", "21d", "28d", "30d", "calendar_month")
+SLO_TIMESLICE_WINDOWS = ("1m", "5m")
+SLO_TIMESLICE_OPERATORS = (
+    "greater_than",
+    "greater_than_or_equals",
+    "less_than",
+    "less_than_or_equals",
+)
+SLO_MISSING_DATA_STRATEGIES = ("uncounted", "good", "bad")
+SLO_ALERT_KINDS = ("burn_rate", "error_budget")
+SLO_BURN_RATE_MODES = ("single", "dual")
+SLO_PRIORITIES = ("P1", "P2", "P3", "P4", "P5")
+SLO_DAYS_OF_WEEK = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+SLO_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "budgetingMethod",
+        "timeWindow",
+        "objectives",
+        "indicator",
+        "expectedHourlyVolume",
+        "runbook",
+        "alerts",
+    }
+)
+SLO_OCCURRENCES_INDICATOR_KEYS = frozenset({"good", "total", "metricLabels"})
+SLO_TIMESLICES_INDICATOR_KEYS = frozenset(
+    {"query", "window", "operator", "threshold", "missingData", "metricLabels"}
+)
+SLO_ALERT_COMMON_KEYS = frozenset(
+    {
+        "kind",
+        "name",
+        "rules",
+        "runbook",
+        "enabled",
+        "disabled_reason",
+        "notify_on_resolved",
+        "incident_minutes",
+        "renotify_minutes",
+        "active_hours",
+    }
+)
+SLO_BURN_RATE_EXTRA_KEYS = frozenset({"mode", "lookbackWindow"})
+SLO_ALERT_RULE_KEYS = frozenset({"priority", "threshold"})
+SLO_METRIC_LABEL_KEYS = frozenset({"source", "target"})
+SLO_ACTIVE_HOURS_KEYS = frozenset({"days", "start", "end"})
 
 
 @dataclass
@@ -49,6 +111,7 @@ class Linter:
         total = 0
         matched_paths: set[str] = set()
         seen_names: dict[str, str] = {}
+        seen_slo_names: dict[str, str] = {}
 
         for profile in self.config.profiles.values():
             if only_paths is None and self.config.strict_keys:
@@ -70,7 +133,7 @@ class Linter:
             matched_paths.update(spec_rels)
             total += len(spec_rels)
             for rel in spec_rels:
-                findings.extend(self._lint_spec(rel, profile, seen_names))
+                findings.extend(self._lint_spec(rel, profile, seen_names, seen_slo_names))
             if only_paths is None:
                 findings.extend(self._uncovered(profile, spec_rels))
 
@@ -95,7 +158,11 @@ class Linter:
     # --- per-spec checks -------------------------------------------------------
 
     def _lint_spec(
-        self, rel: str, profile: Profile, seen_names: dict[str, str]
+        self,
+        rel: str,
+        profile: Profile,
+        seen_names: dict[str, str],
+        seen_slo_names: dict[str, str],
     ) -> list[Finding]:
         abs_path = os.path.join(self.config.root, rel)
         try:
@@ -108,7 +175,9 @@ class Linter:
 
         raw_app = spec.get("app")
         app = raw_app if isinstance(raw_app, dict) else {}
-        findings = self.check_spec_schema(spec, raw_app, app, rel, profile, seen_names)
+        findings = self.check_spec_schema(
+            spec, raw_app, app, rel, profile, seen_names, seen_slo_names
+        )
         findings.extend(self._check_paths(app, abs_path, rel, profile))
         findings.extend(self._check_inventory_and_fields(app, abs_path, rel, profile))
         findings.extend(self._check_unit(app, rel, profile))
@@ -124,7 +193,10 @@ class Linter:
         rel: str,
         profile: Profile,
         seen_names: dict[str, str],
+        seen_slo_names: dict[str, str] | None = None,
     ) -> list[Finding]:
+        if seen_slo_names is None:
+            seen_slo_names = {}
         findings: list[Finding] = []
 
         def err(msg: str) -> None:
@@ -137,6 +209,7 @@ class Linter:
                 "env",
                 "slack_channel",
                 "alerts",
+                "slos",
                 *self.config.spec_fields,
                 *profile.file_ref_fields,
             }
@@ -177,10 +250,14 @@ class Linter:
         if "slack_channel" not in spec:
             err("slack_channel is required (empty string until the webhook exists)")
 
+        has_slos_key = "slos" in spec and spec.get("slos") is not None
         alerts = spec.get("alerts")
-        if not isinstance(alerts, list) or not alerts:
-            err("alerts must be a non-empty list")
-            return findings
+        if alerts is None and has_slos_key:
+            alerts = []
+        elif not isinstance(alerts, list) or (not alerts and not has_slos_key):
+            err("alerts must be a non-empty list (or declare a non-empty slos list)")
+            alerts = []
+
         valid_kinds = set(profile.kinds) | {"custom"}
         builtin_custom = ("name", self.config.custom_query_field, "condition")
         for i, alert in enumerate(alerts):
@@ -238,6 +315,11 @@ class Linter:
                         is_error=False,
                     )
                 )
+
+        if has_slos_key:
+            findings.extend(
+                self._check_slos(spec, app, rel, profile, seen_names, seen_slo_names)
+            )
         return findings
 
     def _declared_alert_paths(
@@ -467,6 +549,695 @@ class Linter:
         else:
             seen_names[rendered] = rel
 
+    def _check_slos(
+        self,
+        spec: dict,
+        app: dict,
+        rel: str,
+        profile: Profile,
+        seen_alert_names: dict[str, str],
+        seen_slo_names: dict[str, str],
+    ) -> list[Finding]:
+        findings: list[Finding] = []
+        raw_slos = spec.get("slos")
+        if not isinstance(raw_slos, list) or not raw_slos:
+            return [Finding(rel, "E-SCHEMA", "slos must be a non-empty list when declared")]
+
+        env_val = str(spec.get("env") or "")
+        min_bad_events = (
+            profile.slo_min_bad_events
+            if profile.slo_min_bad_events is not None
+            else self.config.slo_min_bad_events
+        )
+
+        for idx, slo in enumerate(raw_slos):
+            if not isinstance(slo, dict):
+                findings.append(Finding(rel, "E-SCHEMA", f"slos[{idx}] must be a mapping"))
+                continue
+            raw_name = slo.get("name")
+            label = f"slos[{idx}] ({raw_name})" if isinstance(raw_name, str) and raw_name.strip() else f"slos[{idx}]"
+
+            if self.config.strict_keys:
+                extra = sorted(set(slo) - SLO_ALLOWED_KEYS)
+                if extra:
+                    findings.append(Finding(rel, "E-SCHEMA", f"{label} unknown key(s): {extra}"))
+
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires a non-empty name string"))
+                slo_name = ""
+            else:
+                slo_name = raw_name.strip()
+
+            if "description" in slo and slo["description"] is not None:
+                if not isinstance(slo["description"], str):
+                    findings.append(
+                        Finding(rel, "E-VALUE", f"{label} description must be a string")
+                    )
+
+            method = slo.get("budgetingMethod")
+            if method is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires budgetingMethod"))
+            elif str(method) not in SLO_BUDGETING_METHODS:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} budgetingMethod {method!r} is not one of {list(SLO_BUDGETING_METHODS)}",
+                    )
+                )
+
+            time_window = slo.get("timeWindow")
+            if time_window is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires timeWindow"))
+            elif str(time_window) not in SLO_TIME_WINDOWS:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} timeWindow {time_window!r} is not one of {list(SLO_TIME_WINDOWS)}",
+                    )
+                )
+
+            target_val = self._check_slo_objectives(slo, label, rel, findings)
+            self._check_slo_indicator(slo, method, label, rel, findings)
+
+            exp_vol: float | None = None
+            if "expectedHourlyVolume" in slo and slo["expectedHourlyVolume"] is not None:
+                raw_vol = slo["expectedHourlyVolume"]
+                if (
+                    not isinstance(raw_vol, (int, float))
+                    or isinstance(raw_vol, bool)
+                    or not math.isfinite(raw_vol)
+                    or raw_vol <= 0
+                ):
+                    findings.append(
+                        Finding(
+                            rel,
+                            "E-VALUE",
+                            f"{label} expectedHourlyVolume must be a finite number > 0, got {raw_vol!r}",
+                        )
+                    )
+                else:
+                    exp_vol = float(raw_vol)
+
+            if slo_name:
+                rendered_slo_name = format_slo_name(
+                    self.config, profile, app, slo_name, env_val
+                )
+                dedup_key = rendered_slo_name or f"{profile.name}:{app.get(self.config.id_field, '')}:{slo_name}"
+                prev = seen_slo_names.get(dedup_key)
+                if prev is not None:
+                    findings.append(
+                        Finding(
+                            rel,
+                            "E-DUPLICATE",
+                            f"{label} duplicate SLO name {dedup_key!r} (already declared in {prev})",
+                        )
+                    )
+                else:
+                    seen_slo_names[dedup_key] = rel
+
+            raw_runbook = slo.get("runbook")
+            has_slo_runbook = isinstance(raw_runbook, str) and bool(raw_runbook.strip())
+            if not has_slo_runbook:
+                findings.append(
+                    Finding(
+                        rel,
+                        "W-NO-RUNBOOK",
+                        f"{label} has no runbook — SLO alerts will carry no triage instructions",
+                        is_error=False,
+                    )
+                )
+
+            burn_rules = self._check_slo_alerts(
+                slo, slo_name, label, app, env_val, profile, rel, seen_alert_names, findings
+            )
+
+            if min_bad_events is not None and target_val is not None and burn_rules:
+                error_budget_fraction = (100.0 - target_val) / 100.0
+                if method == "occurrences" and exp_vol is not None:
+                    scored = [
+                        (
+                            exp_vol * hours * threshold * error_budget_fraction,
+                            hours,
+                            threshold,
+                            prio,
+                            alabel,
+                        )
+                        for hours, threshold, prio, alabel in burn_rules
+                    ]
+                    min_bad, hours, threshold, prio, alabel = min(
+                        scored, key=lambda item: (item[0], item[1], item[2])
+                    )
+                    if min_bad < min_bad_events:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "W-SLO-LOW-TRAFFIC",
+                                f"{label} {alabel} ({prio}, {threshold}x over {hours}h) would fire on "
+                                f"~{min_bad:.2f} bad event(s) at expectedHourlyVolume={exp_vol:g} "
+                                f"and target={target_val:g}% (below threshold {min_bad_events:g}); "
+                                "consider a longer lookbackWindow or higher burn threshold",
+                                is_error=False,
+                            )
+                        )
+                elif method == "timeslices":
+                    ind_dict = slo.get("indicator") if isinstance(slo.get("indicator"), dict) else {}
+                    win_str = str(ind_dict.get("window") or "")
+                    slices_per_hr = _SLO_TIMESLICE_PER_HOUR.get(win_str)
+                    if slices_per_hr is not None:
+                        scored = [
+                            (
+                                slices_per_hr * hours * threshold * error_budget_fraction,
+                                hours,
+                                threshold,
+                                prio,
+                                alabel,
+                            )
+                            for hours, threshold, prio, alabel in burn_rules
+                        ]
+                        min_bad, hours, threshold, prio, alabel = min(
+                            scored, key=lambda item: (item[0], item[1], item[2])
+                        )
+                        if min_bad < min_bad_events:
+                            md = str(ind_dict.get("missingData") or "uncounted")
+                            md_note = (
+                                " (or fewer if windows have missing data)"
+                                if md == "uncounted"
+                                else ""
+                            )
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "W-SLO-LOW-TRAFFIC",
+                                    f"{label} {alabel} ({prio}, {threshold}x over {hours}h) would fire on "
+                                    f"~{min_bad:.2f} bad {win_str} window(s){md_note} at "
+                                    f"{slices_per_hr} window(s)/h and target={target_val:g}% "
+                                    f"(below threshold {min_bad_events:g}); consider a longer "
+                                    "lookbackWindow or higher burn threshold",
+                                    is_error=False,
+                                )
+                            )
+
+        return findings
+
+    def _check_slo_objectives(
+        self, slo: dict, label: str, rel: str, findings: list[Finding]
+    ) -> float | None:
+        objectives = slo.get("objectives")
+        if objectives is None:
+            findings.append(Finding(rel, "E-SCHEMA", f"{label} requires objectives"))
+            return None
+        if not isinstance(objectives, dict):
+            findings.append(
+                Finding(
+                    rel,
+                    "E-SCHEMA",
+                    f"{label} objectives must be a mapping, got {type(objectives).__name__}",
+                )
+            )
+            return None
+        if self.config.strict_keys:
+            extra = sorted(set(objectives) - {"target"})
+            if extra:
+                findings.append(
+                    Finding(rel, "E-SCHEMA", f"{label} unknown key(s) in objectives: {extra}")
+                )
+        target = objectives.get("target")
+        if target is None:
+            findings.append(Finding(rel, "E-SCHEMA", f"{label} requires objectives.target"))
+            return None
+        if (
+            not isinstance(target, (int, float))
+            or isinstance(target, bool)
+            or not math.isfinite(target)
+            or not (0 < target < 100)
+        ):
+            findings.append(
+                Finding(
+                    rel,
+                    "E-VALUE",
+                    f"{label} objectives.target ({target!r}) must be a finite number strictly between 0 and 100",
+                )
+            )
+            return None
+        return float(target)
+
+    def _check_slo_indicator(
+        self, slo: dict, method: object, label: str, rel: str, findings: list[Finding]
+    ) -> None:
+        ind = slo.get("indicator")
+        if ind is None:
+            findings.append(Finding(rel, "E-SCHEMA", f"{label} requires indicator"))
+            return
+        if not isinstance(ind, dict):
+            findings.append(
+                Finding(
+                    rel,
+                    "E-SCHEMA",
+                    f"{label} indicator must be a mapping, got {type(ind).__name__}",
+                )
+            )
+            return
+
+        if method == "occurrences":
+            if self.config.strict_keys:
+                extra = sorted(set(ind) - SLO_OCCURRENCES_INDICATOR_KEYS)
+                if extra:
+                    findings.append(
+                        Finding(rel, "E-SCHEMA", f"{label} unknown key(s) in indicator: {extra}")
+                    )
+            for req_key in ("good", "total"):
+                val = ind.get(req_key)
+                if val is None:
+                    findings.append(Finding(rel, "E-SCHEMA", f"{label} requires indicator.{req_key}"))
+                elif not isinstance(val, str) or not val.strip():
+                    findings.append(
+                        Finding(
+                            rel,
+                            "E-VALUE",
+                            f"{label} indicator.{req_key} must be a non-empty string, got {val!r}",
+                        )
+                    )
+        elif method == "timeslices":
+            if self.config.strict_keys:
+                extra = sorted(set(ind) - SLO_TIMESLICES_INDICATOR_KEYS)
+                if extra:
+                    findings.append(
+                        Finding(rel, "E-SCHEMA", f"{label} unknown key(s) in indicator: {extra}")
+                    )
+            query = ind.get("query")
+            if query is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires indicator.query"))
+            elif not isinstance(query, str) or not query.strip():
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} indicator.query must be a non-empty string, got {query!r}",
+                    )
+                )
+            win = ind.get("window")
+            if win is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires indicator.window"))
+            elif str(win) not in SLO_TIMESLICE_WINDOWS:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} indicator.window {win!r} is not one of {list(SLO_TIMESLICE_WINDOWS)}",
+                    )
+                )
+            op = ind.get("operator")
+            if op is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires indicator.operator"))
+            elif str(op) not in SLO_TIMESLICE_OPERATORS:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} indicator.operator {op!r} is not one of {list(SLO_TIMESLICE_OPERATORS)}",
+                    )
+                )
+            thr = ind.get("threshold")
+            if thr is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires indicator.threshold"))
+            elif (
+                not isinstance(thr, (int, float))
+                or isinstance(thr, bool)
+                or not math.isfinite(thr)
+            ):
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} indicator.threshold must be a finite number, got {thr!r}",
+                    )
+                )
+            missing_data = ind.get("missingData")
+            if missing_data is not None and str(missing_data) not in SLO_MISSING_DATA_STRATEGIES:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} indicator.missingData {missing_data!r} is not one of "
+                        f"{list(SLO_MISSING_DATA_STRATEGIES)}",
+                    )
+                )
+
+        if "metricLabels" in ind and ind["metricLabels"] is not None:
+            raw_labels = ind["metricLabels"]
+            if not isinstance(raw_labels, list):
+                findings.append(
+                    Finding(rel, "E-VALUE", f"{label} indicator.metricLabels must be a list")
+                )
+            elif len(raw_labels) > 10:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} indicator.metricLabels may declare at most 10 labels, got {len(raw_labels)}",
+                    )
+                )
+            else:
+                for lidx, entry in enumerate(raw_labels):
+                    if not isinstance(entry, dict):
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-SCHEMA",
+                                f"{label} indicator.metricLabels[{lidx}] must be a mapping",
+                            )
+                        )
+                        continue
+                    if self.config.strict_keys:
+                        extra_l = sorted(set(entry) - SLO_METRIC_LABEL_KEYS)
+                        if extra_l:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-SCHEMA",
+                                    f"{label} unknown key(s) in indicator.metricLabels[{lidx}]: {extra_l}",
+                                )
+                            )
+                    for req_k in ("source", "target"):
+                        lv = entry.get(req_k)
+                        if not isinstance(lv, str) or not lv.strip():
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-SCHEMA",
+                                    f"{label} indicator.metricLabels[{lidx}] requires non-empty {req_k}",
+                                )
+                            )
+                            continue
+                        cleaned_lv = lv.strip().removeprefix("$d.") if req_k == "source" else lv.strip()
+                        if not cleaned_lv:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{label} indicator.metricLabels[{lidx}].{req_k} must not be empty after stripping '$d.'",
+                                )
+                            )
+                        elif len(cleaned_lv) > _E2M_LABEL_MAX_LEN:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{label} indicator.metricLabels[{lidx}].{req_k} length "
+                                    f"({len(cleaned_lv)}) exceeds max {_E2M_LABEL_MAX_LEN}",
+                                )
+                            )
+                        elif req_k == "target" and not _E2M_TARGET_LABEL_RE.match(cleaned_lv):
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{label} indicator.metricLabels[{lidx}].target {cleaned_lv!r} "
+                                    "must match ^[A-Za-z0-9_/-]+$",
+                                )
+                            )
+
+    def _check_slo_alerts(
+        self,
+        slo: dict,
+        slo_name: str,
+        slo_label: str,
+        app: dict,
+        env_val: str,
+        profile: Profile,
+        rel: str,
+        seen_alert_names: dict[str, str],
+        findings: list[Finding],
+    ) -> list[tuple[int, float, str, str]]:
+        """Validate SLO alerts and return burn-rate rule tuples (hours, threshold, priority, label)."""
+        raw_alerts = slo.get("alerts")
+        if raw_alerts is None or raw_alerts == []:
+            findings.append(
+                Finding(
+                    rel,
+                    "W-SLO-NO-ALERT",
+                    f"{slo_label} has no alerts — add at least one burn_rate or error_budget alert",
+                    is_error=False,
+                )
+            )
+            return []
+        if not isinstance(raw_alerts, list):
+            findings.append(Finding(rel, "E-SCHEMA", f"{slo_label} alerts must be a list"))
+            return []
+
+        burn_rules: list[tuple[int, float, str, str]] = []
+        for aidx, alert in enumerate(raw_alerts):
+            alabel = f"{slo_label}.alerts[{aidx}]"
+            if not isinstance(alert, dict):
+                findings.append(Finding(rel, "E-SCHEMA", f"{alabel} must be a mapping"))
+                continue
+            kind = alert.get("kind")
+            if kind is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{alabel} requires kind"))
+                continue
+            if str(kind) not in SLO_ALERT_KINDS:
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{alabel} kind {kind!r} is not one of {list(SLO_ALERT_KINDS)}",
+                    )
+                )
+                continue
+
+            if self.config.strict_keys:
+                allowed = (
+                    SLO_ALERT_COMMON_KEYS | SLO_BURN_RATE_EXTRA_KEYS
+                    if kind == "burn_rate"
+                    else SLO_ALERT_COMMON_KEYS
+                )
+                extra = sorted(set(alert) - allowed)
+                if extra:
+                    findings.append(Finding(rel, "E-SCHEMA", f"{alabel} ({kind}) unknown key(s): {extra}"))
+
+            suffix = kind
+            if "name" in alert and alert["name"] is not None:
+                if not isinstance(alert["name"], str) or not alert["name"].strip():
+                    findings.append(
+                        Finding(rel, "E-VALUE", f"{alabel} ({kind}) name must be a non-empty string")
+                    )
+                else:
+                    suffix = alert["name"].strip()
+
+            hours: int | None = None
+            if kind == "burn_rate":
+                mode = alert.get("mode")
+                if mode is None:
+                    findings.append(Finding(rel, "E-SCHEMA", f"{alabel} (burn_rate) requires mode"))
+                elif str(mode) not in SLO_BURN_RATE_MODES:
+                    findings.append(
+                        Finding(
+                            rel,
+                            "E-VALUE",
+                            f"{alabel} (burn_rate) mode {mode!r} is not one of {list(SLO_BURN_RATE_MODES)}",
+                        )
+                    )
+                lw = alert.get("lookbackWindow")
+                if lw is None:
+                    findings.append(
+                        Finding(rel, "E-SCHEMA", f"{alabel} (burn_rate) requires lookbackWindow")
+                    )
+                else:
+                    m = _WHOLE_HOURS_RE.match(lw) if isinstance(lw, str) else None
+                    if not m:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-VALUE",
+                                f"{alabel} (burn_rate) lookbackWindow {lw!r} must be whole hours "
+                                "(e.g. '1h', '6h', '24h')",
+                            )
+                        )
+                    else:
+                        hours = int(m.group(1))
+
+            # Validate optional common alert fields
+            if "enabled" in alert and alert["enabled"] is not None:
+                if not isinstance(alert["enabled"], bool):
+                    findings.append(
+                        Finding(rel, "E-VALUE", f"{alabel} ({kind}) enabled must be a boolean")
+                    )
+                elif alert["enabled"] is False:
+                    reason = alert.get("disabled_reason")
+                    if not isinstance(reason, str) or not reason.strip():
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-SCHEMA",
+                                f"{alabel} ({kind}) requires disabled_reason when enabled is False",
+                            )
+                        )
+            for bool_field in ("notify_on_resolved",):
+                if bool_field in alert and alert[bool_field] is not None:
+                    if not isinstance(alert[bool_field], bool):
+                        findings.append(
+                            Finding(rel, "E-VALUE", f"{alabel} ({kind}) {bool_field} must be a boolean")
+                        )
+            for int_field in ("incident_minutes", "renotify_minutes"):
+                if int_field in alert and alert[int_field] is not None:
+                    iv = alert[int_field]
+                    if not isinstance(iv, int) or isinstance(iv, bool) or iv < 1:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-VALUE",
+                                f"{alabel} ({kind}) {int_field} must be a positive integer (>= 1), got {iv!r}",
+                            )
+                        )
+            if "active_hours" in alert and alert["active_hours"] is not None:
+                self._check_slo_active_hours(alert["active_hours"], f"{alabel} ({kind})", rel, findings)
+
+            rules = alert.get("rules")
+            if rules is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{alabel} ({kind}) requires rules"))
+            elif not isinstance(rules, list) or not (1 <= len(rules) <= 5):
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{alabel} ({kind}) rules must be a list of 1 to 5 rules",
+                    )
+                )
+            else:
+                seen_prios: set[str] = set()
+                for ridx, rule in enumerate(rules):
+                    rlabel = f"{alabel} ({kind}).rules[{ridx}]"
+                    if not isinstance(rule, dict):
+                        findings.append(Finding(rel, "E-SCHEMA", f"{rlabel} must be a mapping"))
+                        continue
+                    if self.config.strict_keys:
+                        extra_r = sorted(set(rule) - SLO_ALERT_RULE_KEYS)
+                        if extra_r:
+                            findings.append(
+                                Finding(rel, "E-SCHEMA", f"{rlabel} unknown key(s): {extra_r}")
+                            )
+                    prio = rule.get("priority")
+                    valid_prio = False
+                    if prio is None:
+                        findings.append(Finding(rel, "E-SCHEMA", f"{rlabel} requires priority"))
+                    elif str(prio) not in SLO_PRIORITIES:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-VALUE",
+                                f"{rlabel} priority {prio!r} is not one of {list(SLO_PRIORITIES)}",
+                            )
+                        )
+                    elif str(prio) in seen_prios:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-VALUE",
+                                f"{rlabel} duplicate priority {prio!r} within {alabel}",
+                            )
+                        )
+                    else:
+                        seen_prios.add(str(prio))
+                        valid_prio = True
+
+                    thr = rule.get("threshold")
+                    if thr is None:
+                        findings.append(Finding(rel, "E-SCHEMA", f"{rlabel} requires threshold"))
+                    elif (
+                        not isinstance(thr, (int, float))
+                        or isinstance(thr, bool)
+                        or not math.isfinite(thr)
+                    ):
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-VALUE",
+                                f"{rlabel} threshold must be a finite number, got {thr!r}",
+                            )
+                        )
+                    elif kind == "burn_rate":
+                        if thr <= 0:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{rlabel} burn_rate threshold ({thr}) must be > 0",
+                                )
+                            )
+                        elif hours is not None and valid_prio:
+                            burn_rules.append((hours, float(thr), str(prio), f"alerts[{aidx}] ({suffix})"))
+                    elif kind == "error_budget":
+                        if not (0 <= thr <= 100):
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{rlabel} error_budget threshold ({thr}) must be between 0 and 100",
+                                )
+                            )
+
+            if slo_name:
+                rendered_alert = format_slo_alert_name(
+                    self.config, profile, app, slo_name, str(suffix), env_val
+                )
+                if rendered_alert is not None:
+                    prev = seen_alert_names.get(rendered_alert)
+                    if prev is not None:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "E-DUPLICATE",
+                                f"{alabel} ({kind}) duplicate alert name {rendered_alert!r} "
+                                f"(already declared in {prev})",
+                            )
+                        )
+                    else:
+                        seen_alert_names[rendered_alert] = rel
+
+        return burn_rules
+
+    def _check_slo_active_hours(
+        self, raw: object, label: str, rel: str, findings: list[Finding]
+    ) -> None:
+        if not isinstance(raw, dict):
+            findings.append(
+                Finding(rel, "E-SCHEMA", f"{label} active_hours must be a mapping, got {type(raw).__name__}")
+            )
+            return
+        if self.config.strict_keys:
+            extra = sorted(set(raw) - SLO_ACTIVE_HOURS_KEYS)
+            if extra:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} unknown key(s) in active_hours: {extra}"))
+        days = raw.get("days")
+        if days is None:
+            findings.append(Finding(rel, "E-SCHEMA", f"{label} requires active_hours.days"))
+        elif not isinstance(days, list) or not days:
+            findings.append(Finding(rel, "E-VALUE", f"{label} active_hours.days must be a non-empty list"))
+        else:
+            for d in days:
+                if str(d).lower() not in SLO_DAYS_OF_WEEK:
+                    findings.append(
+                        Finding(
+                            rel,
+                            "E-VALUE",
+                            f"{label} active_hours.days {d!r} is not one of {list(SLO_DAYS_OF_WEEK)}",
+                        )
+                    )
+        for slot in ("start", "end"):
+            sv = raw.get(slot)
+            if sv is None:
+                findings.append(Finding(rel, "E-SCHEMA", f"{label} requires active_hours.{slot}"))
+            elif not isinstance(sv, str) or not _HHMM_RE.match(sv):
+                findings.append(
+                    Finding(
+                        rel,
+                        "E-VALUE",
+                        f"{label} active_hours.{slot} must be HH:MM (00:00..23:59), got {sv!r}",
+                    )
+                )
+
     def _check_paths(self, app: dict, abs_path: str, rel: str, profile: Profile) -> list[Finding]:
         """Spec fields that must agree with where the spec sits in the tree."""
         findings = []
@@ -553,7 +1324,8 @@ class Linter:
     def _check_identifiers(self, spec: dict, rel: str, profile: Profile) -> list[Finding]:
         """Every identifier an alert's query references must exist in tracked sources."""
         findings: list[Finding] = []
-        for alert in spec.get("alerts") or []:
+        raw_alerts = spec.get("alerts")
+        for alert in raw_alerts if isinstance(raw_alerts, list) else ():
             if not isinstance(alert, dict):
                 continue
             kind = alert.get("kind")
@@ -579,6 +1351,32 @@ class Linter:
                             "spec (and re-apply)",
                         )
                     )
+        raw_slos = spec.get("slos")
+        for slo in raw_slos if isinstance(raw_slos, list) else ():
+            if not isinstance(slo, dict):
+                continue
+            ind = slo.get("indicator")
+            if not isinstance(ind, dict):
+                continue
+            slo_name = str(slo.get("name") or "?")
+            for field_key in ("good", "total", "query"):
+                query = ind.get(field_key)
+                if not isinstance(query, str) or not query.strip():
+                    continue
+                for pattern in self.config.query_identifier_patterns:
+                    for identifier in re.findall(pattern, query):
+                        if not identifier_exists(
+                            self.config.root, identifier, self.config.source_globs
+                        ):
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-TOKEN",
+                                    f"slo {slo_name!r} indicator.{field_key} references "
+                                    f"'{identifier}' but no tracked source defines it — "
+                                    "renamed? Update the emitting code or the spec (and re-apply)",
+                                )
+                            )
         return findings
 
     def _check_file_refs(
@@ -721,6 +1519,43 @@ def _resolve_field(mapping: dict, field_path: str) -> tuple[object, str | None]:
         if current is None:
             return None, None
     return current, None
+
+
+def format_slo_name(
+    config: Config, profile: Profile, app: dict, slo_name: str, env_val: str
+) -> str | None:
+    """Render deterministic SLO name from `slo_name_template` (or `name_template`)."""
+    tmpl = profile.slo_name_template or profile.name_template
+    if not tmpl:
+        return None
+    try:
+        rendered = tmpl.format(**app, slo=slo_name, alert=slo_name, env=env_val)
+    except KeyError:
+        return None
+    if "{env}" not in tmpl and env_val and env_val != config.env:
+        rendered = f"{rendered} · {env_val}"
+    return rendered
+
+
+def format_slo_alert_name(
+    config: Config,
+    profile: Profile,
+    app: dict,
+    slo_name: str,
+    alert_suffix: str,
+    env_val: str,
+) -> str | None:
+    """Render deterministic SLO alert name from `name_template`."""
+    if not profile.name_template:
+        return None
+    combined = f"{slo_name} · {alert_suffix}"
+    try:
+        rendered = profile.name_template.format(**app, alert=combined, slo=slo_name, env=env_val)
+    except KeyError:
+        return None
+    if "{env}" not in profile.name_template and env_val and env_val != config.env:
+        rendered = f"{rendered} · {env_val}"
+    return rendered
 
 
 def _ancestor_reported(field_path: str, reported: set[str]) -> bool:

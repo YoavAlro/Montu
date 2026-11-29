@@ -7,16 +7,19 @@ checked-in `monitoring.yaml` specs into deterministic `alertDefProperties` mappi
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
-from dataclasses import dataclass
+import string
+from dataclasses import dataclass, field
 from typing import Any
 
 import yaml
 
 from montu.config import Config, Profile
-from montu.lint import Linter
+from montu.lint import Linter, format_slo_alert_name, format_slo_name
 from montu.providers.coralogix.dataprime import (
     CompileError,
     SimpleLogFilter,
@@ -103,9 +106,114 @@ ALLOWED_CONDITION_KEYS = frozenset(
 )
 ALLOWED_RATIO_KEYS = frozenset({"numerator", "denominator", "min_total"})
 
+SLO_TIME_FRAMES: dict[str, str] = {
+    "1d": "SLO_TIME_FRAME_1_DAY",
+    "7d": "SLO_TIME_FRAME_7_DAYS",
+    "14d": "SLO_TIME_FRAME_14_DAYS",
+    "21d": "SLO_TIME_FRAME_21_DAYS",
+    "28d": "SLO_TIME_FRAME_28_DAYS",
+    "30d": "SLO_TIME_FRAME_30_DAYS",
+    "calendar_month": "SLO_TIME_FRAME_CALENDAR_MONTH",
+}
+
+SLO_WINDOW_SLICE_ENUMS: dict[str, str] = {
+    "1m": "WINDOW_SLO_WINDOW_1_MINUTE",
+    "5m": "WINDOW_SLO_WINDOW_5_MINUTES",
+}
+
+SLO_COMPARISON_OPERATORS: dict[str, str] = {
+    "greater_than": "COMPARISON_OPERATOR_GREATER_THAN",
+    "greater_than_or_equals": "COMPARISON_OPERATOR_GREATER_THAN_OR_EQUALS",
+    "less_than": "COMPARISON_OPERATOR_LESS_THAN",
+    "less_than_or_equals": "COMPARISON_OPERATOR_LESS_THAN_OR_EQUALS",
+}
+
+SLO_MISSING_DATA_STRATEGIES: dict[str, str] = {
+    "uncounted": "MISSING_DATA_STRATEGY_UNCOUNTED",
+    "good": "MISSING_DATA_STRATEGY_GOOD",
+    "bad": "MISSING_DATA_STRATEGY_BAD",
+}
+
+_PRIORITY_RANK: dict[str, int] = {"P1": 1, "P2": 2, "P3": 3, "P4": 4, "P5": 5}
+_E2M_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_E2M_TARGET_LABEL_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
+_E2M_LABEL_MAX_LEN = 255
+_E2M_NAME_MAX_LEN = 255
+_WHOLE_HOURS_RE = re.compile(r"^([1-9]\d*)h$")
+DEFAULT_SLO_PROMQL_TEMPLATE = "sum(sum_over_time({metric}[1m]))"
+DEFAULT_SLO_WINDOW_PROMQL_TEMPLATE = "sum(sum_over_time({metric}[1m]))"
+DEFAULT_E2M_PERMUTATIONS_LIMIT = 100
+
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _PROMQL_REGEX_META = re.compile(r"([.+*?^$()\[\]{}|\\])")
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
+
+
+def pending_slo_id(slo_name: str) -> str:
+    """Deterministic placeholder sloId used before a live SLO exists."""
+    return f"<pending-slo-id:{slo_name}>"
+
+
+def sanitize_e2m_name(raw: str) -> str:
+    """Convert an arbitrary SLO name into a deterministic Prometheus-safe E2M metric prefix."""
+    cleaned = _E2M_NON_ALNUM_RE.sub("_", raw.lower()).strip("_")
+    if not cleaned:
+        cleaned = "slo"
+    if not cleaned[0].isalpha():
+        cleaned = f"slo_{cleaned}"
+    return cleaned
+
+
+@dataclass(frozen=True)
+class SloProviderSettings:
+    enabled: bool = False
+    promql_template: str = DEFAULT_SLO_PROMQL_TEMPLATE
+    window_promql_template: str = DEFAULT_SLO_WINDOW_PROMQL_TEMPLATE
+    e2m_permutations_limit: int = DEFAULT_E2M_PERMUTATIONS_LIMIT
+    e2m_name_template: str = ""
+    error_budget_threshold_scale: float = 1.0
+    sli_schema: str = "legacy"
+    slo_api_key_env: str = ""
+    e2m_api_key_env: str = ""
+
+    @classmethod
+    def from_raw(cls, raw_slo: Any, default_api_key_env: str) -> SloProviderSettings:
+        if raw_slo is None:
+            return cls(
+                enabled=False,
+                slo_api_key_env=default_api_key_env,
+                e2m_api_key_env=default_api_key_env,
+            )
+        if not isinstance(raw_slo, dict):
+            raise SpecRenderError("[providers.coralogix.slo] must be a table")
+        limit = raw_slo.get("e2m_permutations_limit", DEFAULT_E2M_PERMUTATIONS_LIMIT)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 10_000_000):
+            raise SpecRenderError(
+                f"[providers.coralogix.slo] e2m_permutations_limit must be an integer in 1..10000000, got {limit!r}"
+            )
+        scale = raw_slo.get("error_budget_threshold_scale", 1.0)
+        if not isinstance(scale, (int, float)) or isinstance(scale, bool) or scale <= 0:
+            raise SpecRenderError(
+                f"[providers.coralogix.slo] error_budget_threshold_scale must be > 0, got {scale!r}"
+            )
+        sli_schema = str(raw_slo.get("sli_schema") or "legacy").strip()
+        if sli_schema not in ("legacy", "sli_definition"):
+            raise SpecRenderError(
+                f"[providers.coralogix.slo] sli_schema must be 'legacy' or 'sli_definition', got {sli_schema!r}"
+            )
+        return cls(
+            enabled=bool(raw_slo.get("enabled", True)),
+            promql_template=str(raw_slo.get("promql_template") or DEFAULT_SLO_PROMQL_TEMPLATE),
+            window_promql_template=str(
+                raw_slo.get("window_promql_template") or DEFAULT_SLO_WINDOW_PROMQL_TEMPLATE
+            ),
+            e2m_permutations_limit=limit,
+            e2m_name_template=str(raw_slo.get("e2m_name_template") or ""),
+            error_budget_threshold_scale=float(scale),
+            sli_schema=sli_schema,
+            slo_api_key_env=str(raw_slo.get("slo_api_key_env") or default_api_key_env),
+            e2m_api_key_env=str(raw_slo.get("e2m_api_key_env") or default_api_key_env),
+        )
 
 
 @dataclass(frozen=True)
@@ -119,6 +227,7 @@ class ProviderSettings:
     default_incident_minutes: int
     default_renotify_minutes: int
     webhooks: dict[str, int]
+    slo: SloProviderSettings = field(default_factory=SloProviderSettings)
 
     @classmethod
     def from_config(cls, config: Config) -> ProviderSettings:
@@ -140,9 +249,10 @@ class ProviderSettings:
                     f"[providers.coralogix.webhooks] {ch!r} must be an integer webhook externalId"
                 )
             webhooks[str(ch)] = wh_id
+        api_key_env = str(raw.get("api_key_env") or "CORALOGIX_ALERTS_API_KEY")
         return cls(
             domain=domain,
-            api_key_env=str(raw.get("api_key_env") or "CORALOGIX_ALERTS_API_KEY"),
+            api_key_env=api_key_env,
             domain_env=str(raw.get("domain_env") or "CORALOGIX_DOMAIN"),
             managed_by_label=managed_by,
             managed_by_values=frozenset({managed_by, *legacy}),
@@ -150,6 +260,7 @@ class ProviderSettings:
             default_incident_minutes=int(raw.get("default_incident_minutes", 10)),
             default_renotify_minutes=int(raw.get("default_renotify_minutes", 60)),
             webhooks=webhooks,
+            slo=SloProviderSettings.from_raw(raw.get("slo"), api_key_env),
         )
 
 
@@ -159,6 +270,36 @@ class RenderedAlert:
     spec_path: str
     profile: str
     kind: str
+    properties: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RenderedE2M:
+    name: str
+    slo_name: str
+    stream: str
+    spec_path: str
+    profile: str
+    create_params: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RenderedSLO:
+    name: str
+    slo_key: str
+    spec_path: str
+    profile: str
+    e2m_names: tuple[str, ...]
+    properties: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RenderedSLOAlert:
+    name: str
+    slo_name: str
+    spec_path: str
+    profile: str
+    alert_kind: str
     properties: dict[str, Any]
 
 
@@ -173,6 +314,9 @@ class SkippedAlert:
 class RenderResult:
     alerts: list[RenderedAlert]
     skipped: list[SkippedAlert]
+    e2ms: list[RenderedE2M] = field(default_factory=list)
+    slos: list[RenderedSLO] = field(default_factory=list)
+    slo_alerts: list[RenderedSLOAlert] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -208,11 +352,17 @@ def render_estate(config: Config, only_paths: list[str] | None = None) -> Render
     requested = set(only_paths) if only_paths else None
     rendered: list[RenderedAlert] = []
     skipped: list[SkippedAlert] = []
+    e2ms: list[RenderedE2M] = []
+    slos: list[RenderedSLO] = []
+    slo_alerts: list[RenderedSLOAlert] = []
     seen_names: dict[str, str] = {}
+    seen_slo_names: dict[str, str] = {}
+    seen_e2m_names: dict[str, str] = {}
     matched: set[str] = set()
 
     linter = Linter(config)
     schema_seen: dict[str, str] = {}
+    schema_seen_slos: dict[str, str] = {}
 
     for profile in config.profiles.values():
         if requested is None:
@@ -239,7 +389,7 @@ def render_estate(config: Config, only_paths: list[str] | None = None) -> Render
             schema_errors = [
                 f
                 for f in linter.check_spec_schema(
-                    spec, raw_app, app_dict, rel, profile, schema_seen
+                    spec, raw_app, app_dict, rel, profile, schema_seen, schema_seen_slos
                 )
                 if f.is_error
             ]
@@ -250,11 +400,20 @@ def render_estate(config: Config, only_paths: list[str] | None = None) -> Render
                 spec, config=config, profile=profile, settings=settings, spec_path=rel
             )
             for item in spec_res.alerts:
-                _record_unique(item.name, rel, seen_names)
+                _record_unique(item.name, rel, seen_names, kind="alert")
                 rendered.append(item)
             for skip_item in spec_res.skipped:
-                _record_unique(skip_item.name, rel, seen_names)
+                _record_unique(skip_item.name, rel, seen_names, kind="alert")
                 skipped.append(skip_item)
+            for e2m_item in spec_res.e2ms:
+                _record_unique(e2m_item.name, rel, seen_e2m_names, kind="Events2Metrics rule")
+                e2ms.append(e2m_item)
+            for slo_item in spec_res.slos:
+                _record_unique(slo_item.name, rel, seen_slo_names, kind="SLO")
+                slos.append(slo_item)
+            for slo_alert_item in spec_res.slo_alerts:
+                _record_unique(slo_alert_item.name, rel, seen_names, kind="alert")
+                slo_alerts.append(slo_alert_item)
 
     if requested is not None:
         unmatched = sorted(requested - matched)
@@ -263,14 +422,22 @@ def render_estate(config: Config, only_paths: list[str] | None = None) -> Render
                 f"path(s) did not match any montu.toml profile spec_glob: {unmatched}",
                 spec_path=unmatched[0],
             )
-    return RenderResult(alerts=rendered, skipped=skipped)
+    return RenderResult(
+        alerts=rendered,
+        skipped=skipped,
+        e2ms=e2ms,
+        slos=slos,
+        slo_alerts=slo_alerts,
+    )
 
 
-def _record_unique(name: str, spec_path: str, seen_names: dict[str, str]) -> None:
+def _record_unique(
+    name: str, spec_path: str, seen_names: dict[str, str], *, kind: str = "alert"
+) -> None:
     prev = seen_names.get(name)
     if prev is not None:
         raise SpecRenderError(
-            f"duplicate alert name {name!r} in {spec_path} and {prev}", spec_path=spec_path
+            f"duplicate {kind} name {name!r} in {spec_path} and {prev}", spec_path=spec_path
         )
     seen_names[name] = spec_path
 
@@ -298,17 +465,24 @@ def render_spec(
             spec_path=spec_path,
         )
 
+    raw_alerts = spec.get("alerts") or []
+    raw_slos = spec.get("slos") or []
+    needs_webhook = bool(raw_alerts) or any(
+        isinstance(s, dict) and bool(s.get("alerts")) for s in raw_slos
+    )
     channel = (spec.get("slack_channel") or "").strip() if isinstance(spec.get("slack_channel"), str) else ""
-    if not channel:
+    webhook_id: int | None = None
+    if channel:
+        webhook_id = settings.webhooks.get(channel)
+        if webhook_id is None:
+            raise SpecRenderError(
+                f"unknown slack_channel {channel!r}; add its Coralogix outbound webhook externalId "
+                "to [providers.coralogix.webhooks] in montu.toml",
+                spec_path=spec_path,
+            )
+    elif needs_webhook:
         raise SpecRenderError(
             "slack_channel is empty; cannot render alerts without a webhook", spec_path=spec_path
-        )
-    webhook_id = settings.webhooks.get(channel)
-    if webhook_id is None:
-        raise SpecRenderError(
-            f"unknown slack_channel {channel!r}; add its Coralogix outbound webhook externalId "
-            "to [providers.coralogix.webhooks] in montu.toml",
-            spec_path=spec_path,
         )
 
     spec_incident_min = _optional_positive_int(
@@ -330,7 +504,7 @@ def render_spec(
     out: list[RenderedAlert] = []
     skipped: list[SkippedAlert] = []
 
-    for idx, entry in enumerate(spec.get("alerts") or []):
+    for idx, entry in enumerate(raw_alerts):
         if not isinstance(entry, dict):
             raise SpecRenderError(f"alerts[{idx}] must be a mapping", spec_path=spec_path)
         kind = str(entry.get("kind") or "")
@@ -364,6 +538,7 @@ def render_spec(
             )
             continue
 
+        assert webhook_id is not None
         actx = _build_alert_context(
             entry,
             idx=idx,
@@ -390,7 +565,28 @@ def render_spec(
             )
         )
 
-    return RenderResult(alerts=out, skipped=skipped)
+    e2ms, slos, slo_alerts = _render_slos(
+        raw_slos,
+        config=config,
+        profile=profile,
+        settings=settings,
+        app=app,
+        env=env,
+        base_unit=base_unit,
+        labels=labels,
+        webhook_id=webhook_id,
+        default_incident_min=spec_incident_min,
+        default_renotify_min=spec_renotify_min,
+        spec_path=spec_path,
+    )
+
+    return RenderResult(
+        alerts=out,
+        skipped=skipped,
+        e2ms=e2ms,
+        slos=slos,
+        slo_alerts=slo_alerts,
+    )
 
 
 def _dispatch_archetype(
@@ -1189,3 +1385,563 @@ def _build_logs_threshold(
         }
     props["logsThreshold"] = body
     return props
+
+
+# --- SLO rendering (Events2Metrics v2 + SLO v2 + AlertDefs v3 sloThreshold) ---
+
+
+def _render_slos(
+    raw_slos: list[Any],
+    *,
+    config: Config,
+    profile: Profile,
+    settings: ProviderSettings,
+    app: dict[str, Any],
+    env: str,
+    base_unit: str,
+    labels: dict[str, str],
+    webhook_id: int | None,
+    default_incident_min: int,
+    default_renotify_min: int,
+    spec_path: str,
+) -> tuple[list[RenderedE2M], list[RenderedSLO], list[RenderedSLOAlert]]:
+    if not raw_slos:
+        return [], [], []
+
+    prof_cx = profile.providers.get("coralogix") or {}
+    raw_app_filters = prof_cx.get("e2m_application_filters")
+    if raw_app_filters is None:
+        raw_app_filters = []
+    elif (
+        not isinstance(raw_app_filters, list)
+        or not all(isinstance(item, str) and item.strip() for item in raw_app_filters)
+    ):
+        raise SpecRenderError(
+            f"[profiles.{profile.name}.providers.coralogix] e2m_application_filters must be a list "
+            f"of non-empty strings, got {raw_app_filters!r}",
+            spec_path=spec_path,
+        )
+    vars_map = {**app, "env": env, config.unit_field: base_unit, "unit": base_unit}
+    try:
+        app_filters = tuple(item.strip().format(**vars_map) for item in raw_app_filters)
+    except KeyError as exc:
+        raise SpecRenderError(
+            f"missing app field {exc} required by profile {profile.name!r} e2m_application_filters",
+            spec_path=spec_path,
+        ) from exc
+
+    e2ms: list[RenderedE2M] = []
+    slos: list[RenderedSLO] = []
+    slo_alerts: list[RenderedSLOAlert] = []
+
+    for idx, entry in enumerate(raw_slos):
+        if not isinstance(entry, dict):
+            raise SpecRenderError(f"slos[{idx}] must be a mapping", spec_path=spec_path)
+        slo_key = str(entry.get("name") or "").strip()
+        if not slo_key:
+            raise SpecRenderError(f"slos[{idx}] requires a non-empty name", spec_path=spec_path)
+        slo_name = format_slo_name(config, profile, app, slo_key, env)
+        if not slo_name:
+            raise SpecRenderError(
+                f"profile {profile.name!r} requires `slo_name_template` or `name_template` "
+                "to render Coralogix SLO names",
+                spec_path=spec_path,
+            )
+        ctx = f"{spec_path} slos[{idx}] ({slo_name})"
+
+        method = str(entry.get("budgetingMethod") or "")
+        time_window = str(entry.get("timeWindow") or "")
+        if time_window not in SLO_TIME_FRAMES:
+            raise SpecRenderError(
+                f"{ctx}: invalid timeWindow {time_window!r}", spec_path=spec_path
+            )
+        objectives = entry.get("objectives") or {}
+        target = _check_number(
+            objectives.get("target"), "objectives.target", ctx, spec_path=spec_path
+        )
+        if not (0 < target < 100):
+            raise SpecRenderError(
+                f"{ctx}: objectives.target ({target}) must be strictly between 0 and 100",
+                spec_path=spec_path,
+            )
+        indicator = entry.get("indicator")
+        if not isinstance(indicator, dict):
+            raise SpecRenderError(f"{ctx}: indicator must be a mapping", spec_path=spec_path)
+
+        metric_labels = _render_metric_labels(indicator.get("metricLabels"), ctx, spec_path)
+
+        slo_e2ms: list[RenderedE2M] = []
+        sli_fields: dict[str, Any]
+        if method == "occurrences":
+            good_e2m = _build_e2m_rule(
+                dataprime=str(indicator.get("good") or ""),
+                stream="good",
+                slo_name=slo_name,
+                slo_key=slo_key,
+                app=app,
+                env=env,
+                base_unit=base_unit,
+                app_filters=app_filters,
+                metric_labels=metric_labels,
+                settings=settings,
+                profile=profile,
+                ctx=f"{ctx} indicator.good",
+                spec_path=spec_path,
+            )
+            total_e2m = _build_e2m_rule(
+                dataprime=str(indicator.get("total") or ""),
+                stream="total",
+                slo_name=slo_name,
+                slo_key=slo_key,
+                app=app,
+                env=env,
+                base_unit=base_unit,
+                app_filters=app_filters,
+                metric_labels=metric_labels,
+                settings=settings,
+                profile=profile,
+                ctx=f"{ctx} indicator.total",
+                spec_path=spec_path,
+            )
+            slo_e2ms.extend([good_e2m, total_e2m])
+            good_query = _render_slo_promql(
+                settings.slo.promql_template, good_e2m.name, ctx=ctx, spec_path=spec_path
+            )
+            total_query = _render_slo_promql(
+                settings.slo.promql_template, total_e2m.name, ctx=ctx, spec_path=spec_path
+            )
+            req_sli = {
+                "goodEvents": {"query": good_query},
+                "totalEvents": {"query": total_query},
+            }
+            if settings.slo.sli_schema == "sli_definition":
+                sli_fields = {"sliDefinition": {"requestBased": {"custom": req_sli}}}
+            else:
+                sli_fields = {"requestBasedMetricSli": req_sli}
+        elif method == "timeslices":
+            sli_e2m = _build_e2m_rule(
+                dataprime=str(indicator.get("query") or ""),
+                stream="sli",
+                slo_name=slo_name,
+                slo_key=slo_key,
+                app=app,
+                env=env,
+                base_unit=base_unit,
+                app_filters=app_filters,
+                metric_labels=metric_labels,
+                settings=settings,
+                profile=profile,
+                ctx=f"{ctx} indicator.query",
+                spec_path=spec_path,
+            )
+            slo_e2ms.append(sli_e2m)
+            win_str = str(indicator.get("window") or "")
+            if win_str not in SLO_WINDOW_SLICE_ENUMS:
+                raise SpecRenderError(
+                    f"{ctx}: invalid indicator.window {win_str!r}", spec_path=spec_path
+                )
+            op_str = str(indicator.get("operator") or "")
+            if op_str not in SLO_COMPARISON_OPERATORS:
+                raise SpecRenderError(
+                    f"{ctx}: invalid indicator.operator {op_str!r}", spec_path=spec_path
+                )
+            thr = _check_number(
+                indicator.get("threshold"), "indicator.threshold", ctx, spec_path=spec_path
+            )
+            md_str = str(indicator.get("missingData") or "uncounted")
+            if md_str not in SLO_MISSING_DATA_STRATEGIES:
+                raise SpecRenderError(
+                    f"{ctx}: invalid indicator.missingData {md_str!r}", spec_path=spec_path
+                )
+            win_query = _render_slo_promql(
+                settings.slo.window_promql_template,
+                sli_e2m.name,
+                window=win_str,
+                ctx=ctx,
+                spec_path=spec_path,
+            )
+            if settings.slo.sli_schema == "sli_definition":
+                sli_fields = {
+                    "sliDefinition": {
+                        "windowBased": {
+                            "window": SLO_WINDOW_SLICE_ENUMS[win_str],
+                            "missingDataStrategy": SLO_MISSING_DATA_STRATEGIES[md_str],
+                            "custom": {
+                                "query": {"query": win_query},
+                                "comparisonOperator": SLO_COMPARISON_OPERATORS[op_str],
+                                "threshold": thr,
+                            },
+                        }
+                    }
+                }
+            else:
+                sli_fields = {
+                    "windowBasedMetricSli": {
+                        "query": {"query": win_query},
+                        "window": SLO_WINDOW_SLICE_ENUMS[win_str],
+                        "comparisonOperator": SLO_COMPARISON_OPERATORS[op_str],
+                        "threshold": thr,
+                        "missingDataStrategy": SLO_MISSING_DATA_STRATEGIES[md_str],
+                    }
+                }
+        else:
+            raise SpecRenderError(
+                f"{ctx}: unsupported budgetingMethod {method!r}", spec_path=spec_path
+            )
+
+        slo_desc = _clean_slo_description(entry)
+        slo_payload: dict[str, Any] = {
+            "name": slo_name,
+            "description": slo_desc,
+            "targetThresholdPercentage": float(target),
+            "sloTimeFrame": SLO_TIME_FRAMES[time_window],
+            "labels": dict(labels),
+            **sli_fields,
+        }
+        e2ms.extend(slo_e2ms)
+        slos.append(
+            RenderedSLO(
+                name=slo_name,
+                slo_key=slo_key,
+                spec_path=spec_path,
+                profile=profile.name,
+                e2m_names=tuple(item.name for item in slo_e2ms),
+                properties=slo_payload,
+            )
+        )
+
+        slo_runbook = entry.get("runbook")
+        for aidx, alert_entry in enumerate(entry.get("alerts") or []):
+            assert webhook_id is not None
+            slo_alerts.append(
+                _render_slo_alert(
+                    alert_entry,
+                    aidx=aidx,
+                    slo_name=slo_name,
+                    slo_key=slo_key,
+                    slo_runbook=slo_runbook if isinstance(slo_runbook, str) else "",
+                    config=config,
+                    profile=profile,
+                    settings=settings,
+                    app=app,
+                    env=env,
+                    base_unit=base_unit,
+                    labels=labels,
+                    webhook_id=webhook_id,
+                    default_incident_min=default_incident_min,
+                    default_renotify_min=default_renotify_min,
+                    spec_path=spec_path,
+                )
+            )
+
+    return e2ms, slos, slo_alerts
+
+
+def e2m_filter_hash(logs_query: dict[str, Any], metric_labels: list[dict[str, str]]) -> str:
+    """Short deterministic fingerprint of an E2M rule's event-selection query and labels."""
+    canonical = {
+        "logsQuery": {
+            "lucene": str(logs_query.get("lucene") or ""),
+            "applicationnameFilters": sorted(str(x) for x in (logs_query.get("applicationnameFilters") or [])),
+            "subsystemnameFilters": sorted(str(x) for x in (logs_query.get("subsystemnameFilters") or [])),
+            "severityFilters": sorted(str(x) for x in (logs_query.get("severityFilters") or [])),
+        },
+        "metricLabels": sorted(
+            (str(lbl.get("targetLabel") or ""), str(lbl.get("sourceField") or ""))
+            for lbl in metric_labels
+        ),
+    }
+    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
+    return digest[:8]
+
+
+def _format_e2m_name(
+    settings: ProviderSettings,
+    slo_name: str,
+    slo_key: str,
+    stream: str,
+    filter_hash: str,
+    app: dict[str, Any],
+    env: str,
+    spec_path: str,
+) -> str:
+    if settings.slo.e2m_name_template:
+        tmpl = settings.slo.e2m_name_template
+        try:
+            parsed_fields = {
+                fname
+                for _, fname, _, _ in string.Formatter().parse(tmpl)
+                if fname is not None
+            }
+            raw = tmpl.format(
+                **app,
+                slo=slo_key,
+                slo_name=slo_name,
+                stream=stream,
+                filter_hash=filter_hash,
+                env=env,
+            )
+        except KeyError as exc:
+            raise SpecRenderError(
+                f"missing field {exc} required by [providers.coralogix.slo] e2m_name_template",
+                spec_path=spec_path,
+            ) from exc
+        except ValueError as exc:
+            raise SpecRenderError(
+                f"invalid [providers.coralogix.slo] e2m_name_template {tmpl!r}: {exc}",
+                spec_path=spec_path,
+            ) from exc
+        sanitized = sanitize_e2m_name(raw)
+        if (
+            "filter_hash" in parsed_fields
+            and len(sanitized) <= _E2M_NAME_MAX_LEN
+            and filter_hash in sanitized
+        ):
+            return sanitized
+        suffix = f"_{filter_hash}"
+        prefix = sanitized[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
+        return f"{prefix}{suffix}"
+    suffix = f"_{stream}_{filter_hash}"
+    prefix = sanitize_e2m_name(slo_name)[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
+    return f"{prefix}{suffix}"
+
+
+def _build_e2m_rule(
+    *,
+    dataprime: str,
+    stream: str,
+    slo_name: str,
+    slo_key: str,
+    app: dict[str, Any],
+    env: str,
+    base_unit: str,
+    app_filters: tuple[str, ...],
+    metric_labels: list[dict[str, str]],
+    settings: ProviderSettings,
+    profile: Profile,
+    ctx: str,
+    spec_path: str,
+) -> RenderedE2M:
+    try:
+        compiled = compile_filter_query(dataprime)
+        logs_query = compiled.to_e2m_logs_query(
+            default_subsystem=base_unit, application_filters=app_filters
+        )
+    except CompileError as exc:
+        raise SpecRenderError(
+            f"{ctx}: DataPrime compile error: {exc}", spec_path=spec_path
+        ) from exc
+
+    fhash = e2m_filter_hash(logs_query, metric_labels)
+    rule_name = _format_e2m_name(
+        settings, slo_name, slo_key, stream, fhash, app, env, spec_path
+    )
+    create_params: dict[str, Any] = {
+        "name": rule_name,
+        "description": (
+            f"[managed_by={settings.managed_by_label}] SLO {slo_name} ({stream} events)"
+        ),
+        "type": "E2M_TYPE_LOGS2METRICS",
+        "logsQuery": logs_query,
+        "metricLabels": list(metric_labels),
+        "metricFields": [],
+        "permutationsLimit": settings.slo.e2m_permutations_limit,
+    }
+    return RenderedE2M(
+        name=rule_name,
+        slo_name=slo_name,
+        stream=stream,
+        spec_path=spec_path,
+        profile=profile.name,
+        create_params=create_params,
+    )
+
+
+def _render_metric_labels(raw: Any, ctx: str, spec_path: str) -> list[dict[str, str]]:
+    if not raw:
+        return []
+    out: list[dict[str, str]] = []
+    for lidx, item in enumerate(raw):
+        source = str(item.get("source") or "").strip().removeprefix("$d.")
+        target = str(item.get("target") or "").strip()
+        if not source or not target:
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}] requires non-empty source and target",
+                spec_path=spec_path,
+            )
+        if len(source) > _E2M_LABEL_MAX_LEN:
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}].source length ({len(source)}) exceeds max {_E2M_LABEL_MAX_LEN}",
+                spec_path=spec_path,
+            )
+        if len(target) > _E2M_LABEL_MAX_LEN:
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}].target length ({len(target)}) exceeds max {_E2M_LABEL_MAX_LEN}",
+                spec_path=spec_path,
+            )
+        if not _E2M_TARGET_LABEL_RE.match(target):
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}].target {target!r} must match ^[A-Za-z0-9_/-]+$",
+                spec_path=spec_path,
+            )
+        out.append({"sourceField": source, "targetLabel": target})
+    return out
+
+
+def _render_slo_promql(
+    template: str,
+    e2m_name: str,
+    *,
+    window: str = "1m",
+    ctx: str,
+    spec_path: str,
+) -> str:
+    metric = f"{e2m_name}_cx_docs_total"
+    try:
+        return template.format(metric=metric, e2m_name=e2m_name, window=window)
+    except KeyError as exc:
+        raise SpecRenderError(
+            f"{ctx}: invalid placeholder {exc} in Coralogix SLO PromQL template {template!r}",
+            spec_path=spec_path,
+        ) from exc
+
+
+def _clean_slo_description(entry: dict[str, Any]) -> str:
+    raw_desc = entry.get("description")
+    if isinstance(raw_desc, str) and raw_desc.strip():
+        return raw_desc.strip()
+    return _clean_description(entry)
+
+
+def _render_slo_alert(
+    alert_entry: dict[str, Any],
+    *,
+    aidx: int,
+    slo_name: str,
+    slo_key: str,
+    slo_runbook: str,
+    config: Config,
+    profile: Profile,
+    settings: ProviderSettings,
+    app: dict[str, Any],
+    env: str,
+    base_unit: str,
+    labels: dict[str, str],
+    webhook_id: int,
+    default_incident_min: int,
+    default_renotify_min: int,
+    spec_path: str,
+) -> RenderedSLOAlert:
+    kind = str(alert_entry.get("kind") or "")
+    suffix = str(alert_entry.get("name") or kind).strip()
+    alert_name = format_slo_alert_name(config, profile, app, slo_key, suffix, env)
+    if not alert_name:
+        raise SpecRenderError(
+            f"profile {profile.name!r} requires `name_template` to render Coralogix SLO alert names",
+            spec_path=spec_path,
+        )
+    ctx = f"{spec_path} slo({slo_name}).alerts[{aidx}] ({alert_name})"
+
+    raw_rules = alert_entry.get("rules") or []
+    if not isinstance(raw_rules, list) or not (1 <= len(raw_rules) <= 5):
+        raise SpecRenderError(f"{ctx}: rules must contain 1 to 5 items", spec_path=spec_path)
+
+    rendered_rules: list[dict[str, Any]] = []
+    highest_prio = "P5"
+    seen_prios: set[str] = set()
+    for ridx, rule in enumerate(raw_rules):
+        prio = str(rule.get("priority") or "")
+        if prio not in PRIORITIES:
+            raise SpecRenderError(
+                f"{ctx}.rules[{ridx}]: invalid priority {prio!r}", spec_path=spec_path
+            )
+        if prio in seen_prios:
+            raise SpecRenderError(
+                f"{ctx}.rules[{ridx}]: duplicate priority {prio!r}", spec_path=spec_path
+            )
+        seen_prios.add(prio)
+        if _PRIORITY_RANK[prio] < _PRIORITY_RANK[highest_prio]:
+            highest_prio = prio
+
+        raw_thr = _check_number(
+            rule.get("threshold"), f"rules[{ridx}].threshold", ctx, spec_path=spec_path
+        )
+        thr_val: int | float = (
+            round(raw_thr * settings.slo.error_budget_threshold_scale, 6)
+            if kind == "error_budget" and settings.slo.error_budget_threshold_scale != 1.0
+            else raw_thr
+        )
+        rendered_rules.append(
+            {
+                "condition": {"threshold": thr_val},
+                "override": {"priority": PRIORITIES[prio]},
+            }
+        )
+
+    effective_entry = dict(alert_entry)
+    effective_entry["priority"] = highest_prio
+    if not (isinstance(effective_entry.get("runbook"), str) and effective_entry["runbook"].strip()):
+        effective_entry["runbook"] = slo_runbook
+
+    actx = _build_alert_context(
+        effective_entry,
+        idx=aidx,
+        spec_path=spec_path,
+        config=config,
+        profile=profile,
+        app=app,
+        env=env,
+        alert_name=alert_name,
+        base_subsystem=base_unit,
+        labels=labels,
+        webhook_id=webhook_id,
+        default_incident_min=default_incident_min,
+        default_renotify_min=default_renotify_min,
+    )
+
+    slo_threshold: dict[str, Any] = {
+        "sloDefinition": {"sloId": pending_slo_id(slo_name)},
+    }
+    if kind == "burn_rate":
+        mode = str(alert_entry.get("mode") or "")
+        if mode not in ("single", "dual"):
+            raise SpecRenderError(
+                f"{ctx}: burn_rate mode must be 'single' or 'dual', got {mode!r}",
+                spec_path=spec_path,
+            )
+        lw = str(alert_entry.get("lookbackWindow") or "")
+        match = _WHOLE_HOURS_RE.match(lw)
+        if not match:
+            raise SpecRenderError(
+                f"{ctx}: burn_rate lookbackWindow must be whole hours (e.g. '1h'), got {lw!r}",
+                spec_path=spec_path,
+            )
+        slo_threshold["burnRate"] = {
+            "rules": rendered_rules,
+            mode: {
+                "timeDuration": {
+                    "duration": match.group(1),
+                    "unit": "DURATION_UNIT_HOURS",
+                }
+            },
+        }
+    elif kind == "error_budget":
+        slo_threshold["errorBudget"] = {"rules": rendered_rules}
+    else:
+        raise SpecRenderError(f"{ctx}: unsupported SLO alert kind {kind!r}", spec_path=spec_path)
+
+    props = _base_props(
+        actx,
+        alert_type="ALERT_DEF_TYPE_SLO_THRESHOLD",
+        group_by_keys=[],
+        notif_group_by_keys=[],
+    )
+    props["sloThreshold"] = slo_threshold
+    return RenderedSLOAlert(
+        name=alert_name,
+        slo_name=slo_name,
+        spec_path=spec_path,
+        profile=profile.name,
+        alert_kind=kind,
+        properties=props,
+    )

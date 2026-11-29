@@ -108,6 +108,8 @@ class Profile:
     required_fields: tuple[str, ...] = ()
     file_ref_fields: tuple[str, ...] = ()
     name_template: str = ""
+    slo_name_template: str = ""
+    slo_min_bad_events: float | None = None
     common_alert_fields: tuple[str, ...] = ()
     common_allowed_values: dict[str, tuple[str, ...]] = field(default_factory=dict)
     common_requires_when: tuple[ValueRule, ...] = ()
@@ -138,6 +140,7 @@ class Config:
     strict_keys: bool = False
     spec_fields: tuple[str, ...] = ()
     spec_field_types: dict[str, FieldTypeRule] = field(default_factory=dict)
+    slo_min_bad_events: float | None = None
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -175,8 +178,19 @@ def load_config(root: str, path: str | None = None) -> Config:
         strict_keys=bool(engine.get("strict_keys", False)),
         spec_fields=tuple(engine.get("spec_fields") or ()),
         spec_field_types=_load_field_types("engine.spec_field_types", engine.get("spec_field_types")),
+        slo_min_bad_events=_load_optional_pos_number(
+            "engine.slo_min_bad_events", engine.get("slo_min_bad_events")
+        ),
         providers={str(k): dict(v) for k, v in providers_raw.items() if isinstance(v, dict)},
     )
+
+
+def _load_optional_pos_number(label: str, raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool) or raw <= 0:
+        raise ConfigError(f"{label} must be a positive number, got {raw!r}")
+    return float(raw)
 
 
 def _load_spec_globs(profile_name: str, raw_glob: Any) -> tuple[str, ...]:
@@ -238,6 +252,10 @@ def _load_profile(name: str, prof: dict[str, Any]) -> Profile:
         required_fields=tuple(prof.get("required_fields") or ()),
         file_ref_fields=tuple(prof.get("file_ref_fields") or ()),
         name_template=str(prof.get("name_template") or ""),
+        slo_name_template=str(prof.get("slo_name_template") or ""),
+        slo_min_bad_events=_load_optional_pos_number(
+            f"profile {name!r}.slo_min_bad_events", prof.get("slo_min_bad_events")
+        ),
         common_alert_fields=tuple(prof.get("common_alert_fields") or ()),
         common_allowed_values=common_allowed,
         common_requires_when=common_rules,

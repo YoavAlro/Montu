@@ -62,3 +62,16 @@ def _print_spec_line(config: Config, owner: str, rel: str) -> None:
         f"    alerts: {', '.join(str(k) for k in kinds) or 'none'} — "
         f"{with_runbook}/{len(alerts)} runbooks, {dashboard}"
     )
+    slos = spec.get("slos") or []
+    if slos:
+        slo_names = [str((s or {}).get("name", "?")) for s in slos]
+        slo_rb = sum(
+            1
+            for s in slos
+            if isinstance((s or {}).get("runbook"), str) and (s or {}).get("runbook", "").strip()
+        )
+        slo_alerts = sum(len((s or {}).get("alerts") or []) for s in slos)
+        print(
+            f"    slos: {', '.join(slo_names)} — "
+            f"{slo_rb}/{len(slos)} runbooks, {slo_alerts} slo alert(s)"
+        )

@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import string
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -1665,8 +1666,14 @@ def _format_e2m_name(
     spec_path: str,
 ) -> str:
     if settings.slo.e2m_name_template:
+        tmpl = settings.slo.e2m_name_template
         try:
-            raw = settings.slo.e2m_name_template.format(
+            parsed_fields = {
+                fname
+                for _, fname, _, _ in string.Formatter().parse(tmpl)
+                if fname is not None
+            }
+            raw = tmpl.format(
                 **app,
                 slo=slo_key,
                 slo_name=slo_name,
@@ -1679,10 +1686,20 @@ def _format_e2m_name(
                 f"missing field {exc} required by [providers.coralogix.slo] e2m_name_template",
                 spec_path=spec_path,
             ) from exc
-        if "{filter_hash}" in settings.slo.e2m_name_template:
-            return sanitize_e2m_name(raw)[:_E2M_NAME_MAX_LEN]
+        except ValueError as exc:
+            raise SpecRenderError(
+                f"invalid [providers.coralogix.slo] e2m_name_template {tmpl!r}: {exc}",
+                spec_path=spec_path,
+            ) from exc
+        sanitized = sanitize_e2m_name(raw)
+        if (
+            "filter_hash" in parsed_fields
+            and len(sanitized) <= _E2M_NAME_MAX_LEN
+            and filter_hash in sanitized
+        ):
+            return sanitized
         suffix = f"_{filter_hash}"
-        prefix = sanitize_e2m_name(raw)[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
+        prefix = sanitized[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
         return f"{prefix}{suffix}"
     suffix = f"_{stream}_{filter_hash}"
     prefix = sanitize_e2m_name(slo_name)[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"

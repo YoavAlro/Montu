@@ -59,11 +59,33 @@ _TYPE_BLOCKS = (
 )
 _ACTIONABLE_ACTIONS = frozenset({"CREATE", "UPDATE", "RESET", "DISABLE", "DELETE"})
 
+_PROMQL_NAME_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])__name__(?![A-Za-z0-9_])")
 _PROMQL_NAME_MATCHER_RE = re.compile(
-    r"""__name__\s*(=~|!~|=|!=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`([^`]*)`)"""
+    r"""(?<![A-Za-z0-9_])__name__\s*(=~|!~|=|!=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`([^`]*)`)"""
 )
 _PROMQL_SELECTOR_BLOCK_RE = re.compile(r"""\{((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[^}])*)\}""")
 _PROMQL_RE2_ONLY_RE = re.compile(r"""\[\[:|\\[pP]\{|\(\?-""")
+_PROMQL_PRECEDING_IDENT_RE = re.compile(r"([A-Za-z0-9_:]+)\s*$")
+_PROMQL_KEYWORDS = frozenset(
+    {
+        "and",
+        "or",
+        "unless",
+        "by",
+        "without",
+        "on",
+        "ignoring",
+        "group_left",
+        "group_right",
+        "bool",
+        "offset",
+        "atan2",
+        "start",
+        "end",
+        "inf",
+        "nan",
+    }
+)
 
 
 class AlertsBackend(Protocol):
@@ -602,16 +624,17 @@ def _promql_may_reference_metric(query: str, metric_name: str) -> bool:
     if re.search(rf"(?<![A-Za-z0-9_:])({re.escape(metric_name)})(?![A-Za-z0-9_:])", query):
         return True
 
-    # Inspect every `{...}` label selector block (handles bare `{region="us"}` and `{__name__=~"..."}`).
+    # Inspect every `{...}` label selector block (handles bare `{region="us"}`, `up or {region="us"}`,
+    # `{custom__name__="api"}`, and `{__name__=~"..."}`).
     for sel_match in _PROMQL_SELECTOR_BLOCK_RE.finditer(query):
         start = sel_match.start()
         body = sel_match.group(1)
-        prev_idx = start - 1
-        while prev_idx >= 0 and query[prev_idx].isspace():
-            prev_idx -= 1
-        has_metric_prefix = prev_idx >= 0 and bool(re.match(r"[A-Za-z0-9_:]", query[prev_idx]))
+        prev_ident = _PROMQL_PRECEDING_IDENT_RE.search(query[:start])
+        has_metric_prefix = (
+            prev_ident is not None and prev_ident.group(1).lower() not in _PROMQL_KEYWORDS
+        )
 
-        if "__name__" in body:
+        if _PROMQL_NAME_TOKEN_RE.search(body):
             name_matchers = list(_PROMQL_NAME_MATCHER_RE.finditer(body))
             if not name_matchers:
                 return True
@@ -629,11 +652,12 @@ def _promql_may_reference_metric(query: str, metric_name: str) -> bool:
             ):
                 return True
         elif not has_metric_prefix:
-            # Bare label-only selector like `{region="us"}` has no __name__ filter and can match any metric.
+            # Bare label-only selector (e.g. `{region="us"}`, `up or {region="us"}`,
+            # `{custom__name__="api"}`) has no __name__ filter and can match any metric.
             return True
 
     # Fallback: if `__name__` appeared outside a parsed selector block, retain conservatively.
-    if "__name__" in query and not _PROMQL_SELECTOR_BLOCK_RE.search(query):
+    if _PROMQL_NAME_TOKEN_RE.search(query) and not _PROMQL_SELECTOR_BLOCK_RE.search(query):
         return True
     return False
 

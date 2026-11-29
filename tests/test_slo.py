@@ -647,6 +647,23 @@ def test_slo_configurable_promql_template_and_sli_definition_schema(tmp_path: Pa
     assert res_exp.e2ms[0].name.endswith("_good")
     assert len(res_exp.e2ms[0].name.split("_")) == 4
 
+    # Escaped {{filter_hash}} AND >255-char template with trailing {filter_hash} still preserve filter versioning
+    for tmpl in (
+        "fixed_{stream}_{{filter_hash}}",
+        f"{'x' * 260}_{{stream}}_{{filter_hash}}",
+    ):
+        (repo_dir / "montu.toml").write_text(
+            custom_toml.replace('e2m_name_template = "cx_{slug}_{slo}_{stream}"', f'e2m_name_template = "{tmpl}"')
+        )
+        (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(VALID_REQUEST_SLO_SPEC)
+        n1 = render_estate(load_config(str(repo_dir))).e2ms[0].name
+        (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
+            VALID_REQUEST_SLO_SPEC.replace("$d.status_code < 500", "$d.status_code < 400")
+        )
+        n2 = render_estate(load_config(str(repo_dir))).e2ms[0].name
+        assert len(n1) <= 255 and len(n2) <= 255
+        assert n1 != n2
+
 
 def test_e2m_and_slo_clients_and_actionable_permission_errors():
     calls: list[tuple[str, str]] = []
@@ -1100,28 +1117,47 @@ def test_e2m_prune_guard_handles_regex_selectors_and_newly_introduced_references
     assert next(c for c in plan_re2.slo_changes if c.name == "Old Managed RE2 SLO").action == "ORPHAN"
     assert next(c for c in plan_re2.e2m_changes if c.name == "fixed_good").action == "ORPHAN"
 
-    # 3) Bare label-only selector `{region="us"}` (no metric name or __name__) retains candidate E2Ms
-    label_only_slo = CoralogixSLO(
-        id="slo-lbl",
-        name="Label-Only Manual SLO",
-        raw={
-            "id": "slo-lbl",
-            "name": "Label-Only Manual SLO",
-            "labels": {},
-            "requestBasedMetricSli": {
-                "goodEvents": {"query": 'sum(sum_over_time({region="us"}[1m]))'},
-                "totalEvents": {"query": "sum(sum_over_time(other_cx_docs_total[1m]))"},
+    # 3) Bare label-only selectors (`{region="us"}`, `up or {region="us"}`, `{custom__name__="api"}`)
+    #    all retain candidate E2Ms as ORPHAN (including on a retained orphaned SLO with attached alert)
+    for idx, q in enumerate(
+        (
+            'sum(sum_over_time({region="us"}[1m]))',
+            'sum(sum_over_time(up[1m])) or sum(sum_over_time(up or {region="us"}[1m]))',
+            'sum(sum_over_time({custom__name__="api"}[1m]))',
+        )
+    ):
+        slo_id = f"slo-lbl-{idx}"
+        lbl_slo = CoralogixSLO(
+            id=slo_id,
+            name=f"Label-Only SLO {idx}",
+            raw={
+                "id": slo_id,
+                "name": f"Label-Only SLO {idx}",
+                "labels": {"managed_by": "monitoring-yaml"},
+                "requestBasedMetricSli": {
+                    "goodEvents": {"query": q},
+                    "totalEvents": {"query": "sum(sum_over_time(other_cx_docs_total[1m]))"},
+                },
             },
-        },
-    )
-    plan_lbl = build_plan(
-        rendered,
-        [],
-        live_e2ms=[orphan_e2m],
-        live_slos=[label_only_slo],
-        prune_orphans=True,
-    )
-    assert next(c for c in plan_lbl.e2m_changes if c.name == "checkout_legacy").action == "ORPHAN"
+        )
+        lbl_alert = CoralogixAlertDef(
+            id=f"alert-lbl-{idx}",
+            properties={
+                "name": f"Attached {idx}",
+                "enabled": True,
+                "entityLabels": {},
+                "sloThreshold": {"sloDefinition": {"sloId": slo_id}},
+            },
+        )
+        plan_lbl = build_plan(
+            rendered,
+            [lbl_alert],
+            live_e2ms=[orphan_e2m],
+            live_slos=[lbl_slo],
+            prune_orphans=True,
+        )
+        assert next(c for c in plan_lbl.slo_changes if c.name == f"Label-Only SLO {idx}").action == "ORPHAN"
+        assert next(c for c in plan_lbl.e2m_changes if c.name == "checkout_legacy").action == "ORPHAN"
 
     # 4) Newly introduced reference in a desired SLO (via custom promql_template) protects orphan_e2m
     ref_toml = SLO_MONTU_TOML.replace(

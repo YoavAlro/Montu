@@ -25,6 +25,9 @@ from montu.repo import (
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _WHOLE_HOURS_RE = re.compile(r"^([1-9]\d*)h$")
+_E2M_TARGET_LABEL_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
+_E2M_LABEL_MAX_LEN = 255
+_SLO_TIMESLICE_PER_HOUR: dict[str, int] = {"1m": 60, "5m": 12}
 
 SLO_BUDGETING_METHODS = ("occurrences", "timeslices")
 SLO_TIME_WINDOWS = ("1d", "7d", "14d", "21d", "28d", "30d", "calendar_month")
@@ -670,31 +673,71 @@ class Linter:
                 slo, slo_name, label, app, env_val, profile, rel, seen_alert_names, findings
             )
 
-            if (
-                min_bad_events is not None
-                and exp_vol is not None
-                and target_val is not None
-                and burn_rules
-            ):
+            if min_bad_events is not None and target_val is not None and burn_rules:
                 error_budget_fraction = (100.0 - target_val) / 100.0
-                # Check the rule that fires on the fewest bad events (fastest / lowest bad-event trigger).
-                scored = [
-                    (exp_vol * hours * threshold * error_budget_fraction, hours, threshold, prio, alabel)
-                    for hours, threshold, prio, alabel in burn_rules
-                ]
-                min_bad, hours, threshold, prio, alabel = min(scored, key=lambda item: (item[0], item[1], item[2]))
-                if min_bad < min_bad_events:
-                    findings.append(
-                        Finding(
-                            rel,
-                            "W-SLO-LOW-TRAFFIC",
-                            f"{label} {alabel} ({prio}, {threshold}x over {hours}h) would fire on "
-                            f"~{min_bad:.2f} bad event(s) at expectedHourlyVolume={exp_vol:g} "
-                            f"and target={target_val:g}% (below threshold {min_bad_events:g}); "
-                            "consider a longer lookbackWindow or higher burn threshold",
-                            is_error=False,
+                if method == "occurrences" and exp_vol is not None:
+                    scored = [
+                        (
+                            exp_vol * hours * threshold * error_budget_fraction,
+                            hours,
+                            threshold,
+                            prio,
+                            alabel,
                         )
+                        for hours, threshold, prio, alabel in burn_rules
+                    ]
+                    min_bad, hours, threshold, prio, alabel = min(
+                        scored, key=lambda item: (item[0], item[1], item[2])
                     )
+                    if min_bad < min_bad_events:
+                        findings.append(
+                            Finding(
+                                rel,
+                                "W-SLO-LOW-TRAFFIC",
+                                f"{label} {alabel} ({prio}, {threshold}x over {hours}h) would fire on "
+                                f"~{min_bad:.2f} bad event(s) at expectedHourlyVolume={exp_vol:g} "
+                                f"and target={target_val:g}% (below threshold {min_bad_events:g}); "
+                                "consider a longer lookbackWindow or higher burn threshold",
+                                is_error=False,
+                            )
+                        )
+                elif method == "timeslices":
+                    ind_dict = slo.get("indicator") if isinstance(slo.get("indicator"), dict) else {}
+                    win_str = str(ind_dict.get("window") or "")
+                    slices_per_hr = _SLO_TIMESLICE_PER_HOUR.get(win_str)
+                    if slices_per_hr is not None:
+                        scored = [
+                            (
+                                slices_per_hr * hours * threshold * error_budget_fraction,
+                                hours,
+                                threshold,
+                                prio,
+                                alabel,
+                            )
+                            for hours, threshold, prio, alabel in burn_rules
+                        ]
+                        min_bad, hours, threshold, prio, alabel = min(
+                            scored, key=lambda item: (item[0], item[1], item[2])
+                        )
+                        if min_bad < min_bad_events:
+                            md = str(ind_dict.get("missingData") or "uncounted")
+                            md_note = (
+                                " (or fewer if windows have missing data)"
+                                if md == "uncounted"
+                                else ""
+                            )
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "W-SLO-LOW-TRAFFIC",
+                                    f"{label} {alabel} ({prio}, {threshold}x over {hours}h) would fire on "
+                                    f"~{min_bad:.2f} bad {win_str} window(s){md_note} at "
+                                    f"{slices_per_hr} window(s)/h and target={target_val:g}% "
+                                    f"(below threshold {min_bad_events:g}); consider a longer "
+                                    "lookbackWindow or higher burn threshold",
+                                    is_error=False,
+                                )
+                            )
 
         return findings
 
@@ -885,6 +928,34 @@ class Linter:
                                     rel,
                                     "E-SCHEMA",
                                     f"{label} indicator.metricLabels[{lidx}] requires non-empty {req_k}",
+                                )
+                            )
+                            continue
+                        cleaned_lv = lv.strip().removeprefix("$d.") if req_k == "source" else lv.strip()
+                        if not cleaned_lv:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{label} indicator.metricLabels[{lidx}].{req_k} must not be empty after stripping '$d.'",
+                                )
+                            )
+                        elif len(cleaned_lv) > _E2M_LABEL_MAX_LEN:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{label} indicator.metricLabels[{lidx}].{req_k} length "
+                                    f"({len(cleaned_lv)}) exceeds max {_E2M_LABEL_MAX_LEN}",
+                                )
+                            )
+                        elif req_k == "target" and not _E2M_TARGET_LABEL_RE.match(cleaned_lv):
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    "E-VALUE",
+                                    f"{label} indicator.metricLabels[{lidx}].target {cleaned_lv!r} "
+                                    "must match ^[A-Za-z0-9_/-]+$",
                                 )
                             )
 
@@ -1253,7 +1324,8 @@ class Linter:
     def _check_identifiers(self, spec: dict, rel: str, profile: Profile) -> list[Finding]:
         """Every identifier an alert's query references must exist in tracked sources."""
         findings: list[Finding] = []
-        for alert in spec.get("alerts") or []:
+        raw_alerts = spec.get("alerts")
+        for alert in raw_alerts if isinstance(raw_alerts, list) else ():
             if not isinstance(alert, dict):
                 continue
             kind = alert.get("kind")
@@ -1279,7 +1351,8 @@ class Linter:
                             "spec (and re-apply)",
                         )
                     )
-        for slo in spec.get("slos") or []:
+        raw_slos = spec.get("slos")
+        for slo in raw_slos if isinstance(raw_slos, list) else ():
             if not isinstance(slo, dict):
                 continue
             ind = slo.get("indicator")

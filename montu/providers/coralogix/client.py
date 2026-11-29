@@ -34,16 +34,32 @@ SERVICE_PERMISSIONS: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 _NO_METRIC_DATA_PHRASES = (
-    "no data",
-    "no metric",
+    "no data found",
+    "no data points",
+    "no data available",
+    "no metric data",
+    "metric has no data",
+    "metric does not exist",
+    "metrics do not exist",
     "metric not found",
     "metrics not found",
-    "metric does not exist",
     "no time series",
-    "no series",
-    "empty result",
-    "no results",
-    "not reporting",
+    "no timeseries",
+    "no series found",
+    "not reporting data",
+    "query returned no data",
+)
+
+_PERMANENT_VALIDATION_PHRASES = (
+    "query specified",
+    "missing required",
+    "required field",
+    "syntax error",
+    "parse error",
+    "invalid syntax",
+    "malformed",
+    "unsupported",
+    "must be",
 )
 
 
@@ -95,14 +111,50 @@ class CoralogixPermissionError(CoralogixHttpError):
         self.api_key_env = api_key_env
 
 
+def _extract_error_messages(body_text: str) -> list[str]:
+    """Extract structured message/reason strings from a JSON error body, or fall back to raw text."""
+    try:
+        parsed = json.loads(body_text)
+    except ValueError:
+        return [body_text]
+    if not isinstance(parsed, dict):
+        return [body_text]
+    texts: list[str] = []
+    for key in ("message", "error", "reason", "detail"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val)
+    details = parsed.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict):
+                for key in ("message", "reason", "detail"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        texts.append(val)
+            elif isinstance(item, str) and item.strip():
+                texts.append(item)
+    return texts or [body_text]
+
+
 def is_no_metric_data_error(exc: CoralogixHttpError) -> bool:
-    """True when Coralogix rejected SLO creation because the underlying metric has no data yet."""
+    """True when Coralogix rejected SLO creation because the backing metric has no data yet.
+
+    Intentionally narrow: permanent schema/syntax validation errors (e.g. "no metric query
+    specified") must fail apply rather than deferring indefinitely.
+    """
     if isinstance(exc, CoralogixPermissionError):
         return False
-    if exc.status_code not in (400, 404, 422):
+    if exc.status_code not in (400, 422):
         return False
-    lower = exc.body_text.lower()
-    return any(phrase in lower for phrase in _NO_METRIC_DATA_PHRASES)
+    messages = [msg.lower() for msg in _extract_error_messages(exc.body_text)]
+    if any(
+        bad in msg for msg in messages for bad in _PERMANENT_VALIDATION_PHRASES
+    ):
+        return False
+    return any(
+        phrase in msg for msg in messages for phrase in _NO_METRIC_DATA_PHRASES
+    )
 
 
 @dataclass

@@ -47,13 +47,14 @@ def _print_spec_line(config: Config, owner: str, rel: str) -> None:
     except yaml.YAMLError:
         print(f"  {owner}: {rel} (UNPARSEABLE)")
         return
-    alerts = spec.get("alerts") or []
+    raw_alerts = spec.get("alerts")
+    alerts = raw_alerts if isinstance(raw_alerts, list) else []
     kinds = []
     with_runbook = 0
     for alert in alerts:
-        kind = (alert or {}).get("kind", "?")
-        kinds.append(alert.get("name") if kind == "custom" else kind)
-        raw_rb = (alert or {}).get("runbook")
+        kind = (alert if isinstance(alert, dict) else {}).get("kind", "?")
+        kinds.append(alert.get("name") if isinstance(alert, dict) and kind == "custom" else kind)
+        raw_rb = (alert if isinstance(alert, dict) else {}).get("runbook")
         if isinstance(raw_rb, str) and raw_rb.strip():
             with_runbook += 1
     dashboard = "dashboard" if spec.get("dashboard") else "no dashboard"
@@ -62,15 +63,19 @@ def _print_spec_line(config: Config, owner: str, rel: str) -> None:
         f"    alerts: {', '.join(str(k) for k in kinds) or 'none'} — "
         f"{with_runbook}/{len(alerts)} runbooks, {dashboard}"
     )
-    slos = spec.get("slos") or []
+    raw_slos = spec.get("slos")
+    slos = raw_slos if isinstance(raw_slos, list) else []
     if slos:
-        slo_names = [str((s or {}).get("name", "?")) for s in slos]
+        slo_names = [str((s if isinstance(s, dict) else {}).get("name", "?")) for s in slos]
         slo_rb = sum(
             1
             for s in slos
-            if isinstance((s or {}).get("runbook"), str) and (s or {}).get("runbook", "").strip()
+            if isinstance(s, dict) and isinstance(s.get("runbook"), str) and s.get("runbook", "").strip()
         )
-        slo_alerts = sum(len((s or {}).get("alerts") or []) for s in slos)
+        slo_alerts = sum(
+            len(s.get("alerts")) if isinstance(s, dict) and isinstance(s.get("alerts"), list) else 0
+            for s in slos
+        )
         print(
             f"    slos: {', '.join(slo_names)} — "
             f"{slo_rb}/{len(slos)} runbooks, {slo_alerts} slo alert(s)"

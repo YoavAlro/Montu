@@ -7,6 +7,8 @@ checked-in `monitoring.yaml` specs into deterministic `alertDefProperties` mappi
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -133,6 +135,9 @@ SLO_MISSING_DATA_STRATEGIES: dict[str, str] = {
 
 _PRIORITY_RANK: dict[str, int] = {"P1": 1, "P2": 2, "P3": 3, "P4": 4, "P5": 5}
 _E2M_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_E2M_TARGET_LABEL_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
+_E2M_LABEL_MAX_LEN = 255
+_E2M_NAME_MAX_LEN = 255
 _WHOLE_HOURS_RE = re.compile(r"^([1-9]\d*)h$")
 DEFAULT_SLO_PROMQL_TEMPLATE = "sum(sum_over_time({metric}[1m]))"
 DEFAULT_SLO_WINDOW_PROMQL_TEMPLATE = "sum(sum_over_time({metric}[1m]))"
@@ -1403,10 +1408,21 @@ def _render_slos(
         return [], [], []
 
     prof_cx = profile.providers.get("coralogix") or {}
-    raw_app_filters = prof_cx.get("e2m_application_filters") or []
+    raw_app_filters = prof_cx.get("e2m_application_filters")
+    if raw_app_filters is None:
+        raw_app_filters = []
+    elif (
+        not isinstance(raw_app_filters, list)
+        or not all(isinstance(item, str) and item.strip() for item in raw_app_filters)
+    ):
+        raise SpecRenderError(
+            f"[profiles.{profile.name}.providers.coralogix] e2m_application_filters must be a list "
+            f"of non-empty strings, got {raw_app_filters!r}",
+            spec_path=spec_path,
+        )
     vars_map = {**app, "env": env, config.unit_field: base_unit, "unit": base_unit}
     try:
-        app_filters = tuple(str(item).format(**vars_map) for item in raw_app_filters)
+        app_filters = tuple(item.strip().format(**vars_map) for item in raw_app_filters)
     except KeyError as exc:
         raise SpecRenderError(
             f"missing app field {exc} required by profile {profile.name!r} e2m_application_filters",
@@ -1620,11 +1636,30 @@ def _render_slos(
     return e2ms, slos, slo_alerts
 
 
+def e2m_filter_hash(logs_query: dict[str, Any], metric_labels: list[dict[str, str]]) -> str:
+    """Short deterministic fingerprint of an E2M rule's event-selection query and labels."""
+    canonical = {
+        "logsQuery": {
+            "lucene": str(logs_query.get("lucene") or ""),
+            "applicationnameFilters": sorted(str(x) for x in (logs_query.get("applicationnameFilters") or [])),
+            "subsystemnameFilters": sorted(str(x) for x in (logs_query.get("subsystemnameFilters") or [])),
+            "severityFilters": sorted(str(x) for x in (logs_query.get("severityFilters") or [])),
+        },
+        "metricLabels": sorted(
+            (str(lbl.get("targetLabel") or ""), str(lbl.get("sourceField") or ""))
+            for lbl in metric_labels
+        ),
+    }
+    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
+    return digest[:8]
+
+
 def _format_e2m_name(
     settings: ProviderSettings,
     slo_name: str,
     slo_key: str,
     stream: str,
+    filter_hash: str,
     app: dict[str, Any],
     env: str,
     spec_path: str,
@@ -1632,15 +1667,22 @@ def _format_e2m_name(
     if settings.slo.e2m_name_template:
         try:
             raw = settings.slo.e2m_name_template.format(
-                **app, slo=slo_key, slo_name=slo_name, stream=stream, env=env
+                **app,
+                slo=slo_key,
+                slo_name=slo_name,
+                stream=stream,
+                filter_hash=filter_hash,
+                env=env,
             )
         except KeyError as exc:
             raise SpecRenderError(
                 f"missing field {exc} required by [providers.coralogix.slo] e2m_name_template",
                 spec_path=spec_path,
             ) from exc
-        return sanitize_e2m_name(raw)
-    return f"{sanitize_e2m_name(slo_name)}_{stream}"
+        return sanitize_e2m_name(raw)[:_E2M_NAME_MAX_LEN]
+    suffix = f"_{stream}_{filter_hash}"
+    prefix = sanitize_e2m_name(slo_name)[: _E2M_NAME_MAX_LEN - len(suffix)].rstrip("_") or "slo"
+    return f"{prefix}{suffix}"
 
 
 def _build_e2m_rule(
@@ -1669,7 +1711,10 @@ def _build_e2m_rule(
             f"{ctx}: DataPrime compile error: {exc}", spec_path=spec_path
         ) from exc
 
-    rule_name = _format_e2m_name(settings, slo_name, slo_key, stream, app, env, spec_path)
+    fhash = e2m_filter_hash(logs_query, metric_labels)
+    rule_name = _format_e2m_name(
+        settings, slo_name, slo_key, stream, fhash, app, env, spec_path
+    )
     create_params: dict[str, Any] = {
         "name": rule_name,
         "description": (
@@ -1695,12 +1740,27 @@ def _render_metric_labels(raw: Any, ctx: str, spec_path: str) -> list[dict[str, 
     if not raw:
         return []
     out: list[dict[str, str]] = []
-    for item in raw:
+    for lidx, item in enumerate(raw):
         source = str(item.get("source") or "").strip().removeprefix("$d.")
         target = str(item.get("target") or "").strip()
         if not source or not target:
             raise SpecRenderError(
-                f"{ctx}: indicator.metricLabels entries require non-empty source and target",
+                f"{ctx}: indicator.metricLabels[{lidx}] requires non-empty source and target",
+                spec_path=spec_path,
+            )
+        if len(source) > _E2M_LABEL_MAX_LEN:
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}].source length ({len(source)}) exceeds max {_E2M_LABEL_MAX_LEN}",
+                spec_path=spec_path,
+            )
+        if len(target) > _E2M_LABEL_MAX_LEN:
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}].target length ({len(target)}) exceeds max {_E2M_LABEL_MAX_LEN}",
+                spec_path=spec_path,
+            )
+        if not _E2M_TARGET_LABEL_RE.match(target):
+            raise SpecRenderError(
+                f"{ctx}: indicator.metricLabels[{lidx}].target {target!r} must match ^[A-Za-z0-9_/-]+$",
                 spec_path=spec_path,
             )
         out.append({"sourceField": source, "targetLabel": target})

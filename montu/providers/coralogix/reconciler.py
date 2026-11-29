@@ -6,6 +6,7 @@ import copy
 import difflib
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -58,6 +59,10 @@ _TYPE_BLOCKS = (
 )
 _ACTIONABLE_ACTIONS = frozenset({"CREATE", "UPDATE", "RESET", "DISABLE", "DELETE"})
 
+_PROMQL_NAME_MATCHER_RE = re.compile(
+    r"""__name__\s*(=~|!~|=|!=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`([^`]*)`)"""
+)
+
 
 class AlertsBackend(Protocol):
     def list_alerts(self) -> list[CoralogixAlertDef]: ...
@@ -100,6 +105,7 @@ class PlannedChange:
     detail: str = ""
     resource_type: ResourceType = "alert"
     slo_name: str = ""
+    pending_e2m_names: tuple[str, ...] = ()
 
 
 @dataclass
@@ -133,7 +139,7 @@ class Plan:
 
     @property
     def resets(self) -> list[PlannedChange]:
-        return [change for change in self.slo_changes if change.action == "RESET"]
+        return [change for change in (*self.slo_changes, *self.e2m_changes) if change.action == "RESET"]
 
     @property
     def deletes(self) -> list[PlannedChange]:
@@ -164,6 +170,14 @@ class Plan:
         for item in items:
             out[item.action] = out.get(item.action, 0) + 1
         return out
+
+
+@dataclass
+class ApplyResult:
+    """Apply output lines plus the post-apply plan reflecting actual runtime outcomes."""
+
+    lines: list[str]
+    plan: Plan
 
 
 @dataclass(frozen=True)
@@ -519,9 +533,108 @@ def _rules_slice(norm: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _slo_references_metric(slo_raw: dict[str, Any], e2m_name: str) -> bool:
-    metric_token = f"{e2m_name}_cx_docs_total"
-    return metric_token in json.dumps(slo_raw, sort_keys=True)
+def _extract_slo_promql_queries(slo_raw: dict[str, Any]) -> list[str]:
+    queries: list[str] = []
+    req_legacy = slo_raw.get("requestBasedMetricSli")
+    if isinstance(req_legacy, dict):
+        for side in ("goodEvents", "totalEvents"):
+            q = (req_legacy.get(side) or {}).get("query")
+            if isinstance(q, str) and q:
+                queries.append(q)
+    win_legacy = slo_raw.get("windowBasedMetricSli")
+    if isinstance(win_legacy, dict):
+        q = (win_legacy.get("query") or {}).get("query")
+        if isinstance(q, str) and q:
+            queries.append(q)
+    sli_def = slo_raw.get("sliDefinition")
+    if isinstance(sli_def, dict):
+        rb = sli_def.get("requestBased")
+        if isinstance(rb, dict) and isinstance(rb.get("custom"), dict):
+            for side in ("goodEvents", "totalEvents"):
+                q = (rb["custom"].get(side) or {}).get("query")
+                if isinstance(q, str) and q:
+                    queries.append(q)
+        wb = sli_def.get("windowBased")
+        if isinstance(wb, dict) and isinstance(wb.get("custom"), dict):
+            q = (wb["custom"].get("query") or {}).get("query")
+            if isinstance(q, str) and q:
+                queries.append(q)
+    return queries
+
+
+def _e2m_emitted_metric_names(e2m_raw: dict[str, Any], e2m_name: str) -> list[str]:
+    names = [f"{e2m_name}_cx_docs_total"]
+    for mf in e2m_raw.get("metricFields") or []:
+        if not isinstance(mf, dict):
+            continue
+        base = mf.get("targetBaseMetricName")
+        if isinstance(base, str) and base:
+            names.append(base)
+        for agg in mf.get("aggregations") or []:
+            if isinstance(agg, dict):
+                tname = agg.get("targetMetricName")
+                if isinstance(tname, str) and tname:
+                    names.append(tname)
+    return names
+
+
+def _promql_may_reference_metric(query: str, metric_name: str) -> bool:
+    """Conservative PromQL check: True if `query` directly or via `__name__` selector may read `metric_name`."""
+    if re.search(rf"(?<![A-Za-z0-9_:])({re.escape(metric_name)})(?![A-Za-z0-9_:])", query):
+        return True
+    if "__name__" not in query:
+        return False
+    matches = list(_PROMQL_NAME_MATCHER_RE.finditer(query))
+    if not matches:
+        # Unparseable __name__ expression: cannot rule out dependency.
+        return True
+    for match in matches:
+        op = match.group(1)
+        raw_val = next(g for g in match.groups()[1:] if g is not None)
+        val = raw_val.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+        if op == "=":
+            if val == metric_name:
+                return True
+        elif op == "!=":
+            if val != metric_name:
+                return True
+        elif op == "=~":
+            try:
+                if re.fullmatch(val, metric_name) is not None:
+                    return True
+            except re.error:
+                return True
+        elif op == "!~":
+            try:
+                if re.fullmatch(val, metric_name) is None:
+                    return True
+            except re.error:
+                return True
+    return False
+
+
+def _slo_may_reference_e2m(slo_raw: dict[str, Any], e2m_raw: dict[str, Any], e2m_name: str) -> bool:
+    queries = _extract_slo_promql_queries(slo_raw)
+    if not queries:
+        return False
+    candidates = _e2m_emitted_metric_names(e2m_raw, e2m_name)
+    return any(
+        _promql_may_reference_metric(q, cand) for q in queries for cand in candidates
+    )
+
+
+def _index_attached_alerts_by_slo_id(
+    live_alerts: list[CoralogixAlertDef],
+) -> dict[str, list[CoralogixAlertDef]]:
+    attached: dict[str, list[CoralogixAlertDef]] = {}
+    for live in live_alerts:
+        slo_id = str(
+            (((live.properties.get("sloThreshold") or {}).get("sloDefinition") or {}).get("sloId"))
+            or ""
+        )
+        if slo_id:
+            attached.setdefault(slo_id, []).append(live)
+    return attached
 
 
 def build_plan(
@@ -538,25 +651,50 @@ def build_plan(
     slo_changes: list[PlannedChange] = []
     unmanaged_e2m_count = 0
     unmanaged_slo_count = 0
-    existing_e2m_names: set[str] = set()
     live_slo_id_by_name: dict[str, str] = {}
 
-    if live_e2ms is not None or rendered.e2ms:
-        e2m_changes, unmanaged_e2m_count, existing_e2m_names = _plan_e2ms(
-            rendered.e2ms,
-            live_e2ms or [],
-            live_slos=live_slos or [],
-            desired_slo_names={s.name for s in rendered.slos},
+    live_e2m_list = live_e2ms or []
+    live_slo_list = live_slos or []
+
+    # Pre-compute uniquely matched managed E2M names so SLO planning knows which metrics already exist.
+    e2m_groups: dict[str, list[CoralogixE2M]] = {}
+    for live_e2m in live_e2m_list:
+        e2m_groups.setdefault(live_e2m.name, []).append(live_e2m)
+    existing_e2m_names = {
+        name
+        for name, group in e2m_groups.items()
+        if len(group) == 1 and is_managed_e2m(group[0].raw, managed_by_values)
+    }
+
+    attached_alerts_by_slo_id = _index_attached_alerts_by_slo_id(live_alerts)
+
+    # Plan SLOs before finalizing E2M orphan deletion so we know the exact post-apply SLO set.
+    deleted_slo_ids: set[str] = set()
+    if live_slos is not None or rendered.slos:
+        slo_changes, unmanaged_slo_count, live_slo_id_by_name, deleted_slo_ids = _plan_slos(
+            rendered.slos,
+            live_slo_list,
+            existing_e2m_names=existing_e2m_names,
+            attached_alerts_by_slo_id=attached_alerts_by_slo_id,
             managed_by_label=managed_by_label,
             managed_by_values=managed_by_values,
             prune_orphans=prune_orphans,
         )
 
-    if live_slos is not None or rendered.slos:
-        slo_changes, unmanaged_slo_count, live_slo_id_by_name = _plan_slos(
-            rendered.slos,
-            live_slos or [],
-            existing_e2m_names=existing_e2m_names,
+    if live_e2ms is not None or rendered.e2ms:
+        # Post-apply SLO payloads that must keep their E2M rules intact:
+        # - all live SLOs not planned for deletion (unmanaged, retained orphans, and current live managed SLOs)
+        # - all desired SLO payloads (catches newly introduced metric references via custom templates)
+        post_apply_slos: list[tuple[str, dict[str, Any]]] = [
+            (s.name, s.raw) for s in live_slo_list if s.id not in deleted_slo_ids
+        ]
+        post_apply_slos.extend((s.name, s.properties) for s in rendered.slos)
+
+        e2m_changes, unmanaged_e2m_count = _plan_e2ms(
+            rendered.e2ms,
+            live_e2m_list,
+            live_slo_names=set(live_slo_id_by_name),
+            post_apply_slos=post_apply_slos,
             managed_by_label=managed_by_label,
             managed_by_values=managed_by_values,
             prune_orphans=prune_orphans,
@@ -604,12 +742,12 @@ def _plan_e2ms(
     desired_e2ms: list[RenderedE2M],
     live_e2ms: list[CoralogixE2M],
     *,
-    live_slos: list[CoralogixSLO],
-    desired_slo_names: set[str],
+    live_slo_names: set[str],
+    post_apply_slos: list[tuple[str, dict[str, Any]]],
     managed_by_label: str,
     managed_by_values: frozenset[str],
     prune_orphans: bool,
-) -> tuple[list[PlannedChange], int, set[str]]:
+) -> tuple[list[PlannedChange], int]:
     live_by_name: dict[str, list[CoralogixE2M]] = {}
     unmanaged_count = 0
     for live in live_e2ms:
@@ -618,7 +756,6 @@ def _plan_e2ms(
         live_by_name.setdefault(live.name, []).append(live)
 
     changes: list[PlannedChange] = []
-    existing_managed_names: set[str] = set()
     desired_names: set[str] = set()
 
     for desired in desired_e2ms:
@@ -679,7 +816,6 @@ def _plan_e2ms(
             )
             continue
 
-        existing_managed_names.add(desired.name)
         live_norm = canonicalize_e2m(target.raw)
         desired_norm = canonicalize_e2m(desired.create_params)
         left = json.dumps(live_norm, indent=2, sort_keys=True).splitlines()
@@ -701,37 +837,75 @@ def _plan_e2ms(
                 )
             )
         else:
+            cats = classify_e2m_change(live_norm, desired_norm)
+            is_sli_filter_reset = (
+                desired.slo_name in live_slo_names
+                and any(cat in ("query", "metricLabels") for cat in cats)
+            )
+            if is_sli_filter_reset:
+                changes.append(
+                    PlannedChange(
+                        action="RESET",
+                        name=desired.name,
+                        spec_path=desired.spec_path,
+                        alert_id=target.id,
+                        payload=e2m_replace_payload(desired.create_params, target.id),
+                        diff_lines=diff,
+                        categories=cats,
+                        detail=(
+                            f"SLI FILTER CHANGE: mutates event selection for live SLO {desired.slo_name!r} "
+                            "with no backfill; pass --allow-slo-reset to apply"
+                        ),
+                        resource_type="e2m",
+                        slo_name=desired.slo_name,
+                    )
+                )
+            else:
+                changes.append(
+                    PlannedChange(
+                        action="UPDATE",
+                        name=desired.name,
+                        spec_path=desired.spec_path,
+                        alert_id=target.id,
+                        payload=e2m_replace_payload(desired.create_params, target.id),
+                        diff_lines=diff,
+                        categories=cats,
+                        resource_type="e2m",
+                        slo_name=desired.slo_name,
+                    )
+                )
+
+    # Orphaned managed E2M rules — group by exact name first so duplicates surface as CONFLICT.
+    for name in sorted(live_by_name):
+        if name in desired_names:
+            continue
+        group = live_by_name[name]
+        if not any(is_managed_e2m(item.raw, managed_by_values) for item in group):
+            continue
+        if len(group) > 1:
+            ids = ", ".join(item.id for item in group)
             changes.append(
                 PlannedChange(
-                    action="UPDATE",
-                    name=desired.name,
-                    spec_path=desired.spec_path,
-                    alert_id=target.id,
-                    payload=e2m_replace_payload(desired.create_params, target.id),
-                    diff_lines=diff,
-                    categories=classify_e2m_change(live_norm, desired_norm),
+                    action="CONFLICT",
+                    name=name,
+                    alert_id=ids,
+                    detail=(
+                        f"multiple live Events2Metrics rules share orphaned name {name!r} "
+                        f"(ids={ids}); deduplicate in Coralogix first"
+                    ),
                     resource_type="e2m",
-                    slo_name=desired.slo_name,
                 )
             )
+            continue
 
-    # Orphaned managed E2M rules
-    for live in sorted(live_e2ms, key=lambda item: item.name):
-        if not is_managed_e2m(live.raw, managed_by_values):
-            continue
-        if live.name in desired_names:
-            continue
-        # Safety check: never delete an E2M rule still referenced by an unmanaged or kept SLO.
-        referencing_slos = [
-            s.name
-            for s in live_slos
-            if _slo_references_metric(s.raw, live.name)
-            and (
-                not is_managed_slo(s.raw, managed_by_values)
-                or s.name in desired_slo_names
-                or not prune_orphans
-            )
-        ]
+        live = group[0]
+        referencing_slos = sorted(
+            {
+                slo_name
+                for slo_name, slo_raw in post_apply_slos
+                if _slo_may_reference_e2m(slo_raw, live.raw, live.name)
+            }
+        )
         if prune_orphans and not referencing_slos:
             changes.append(
                 PlannedChange(
@@ -758,7 +932,7 @@ def _plan_e2ms(
                 )
             )
 
-    return changes, unmanaged_count, existing_managed_names
+    return changes, unmanaged_count
 
 
 def _plan_slos(
@@ -766,10 +940,11 @@ def _plan_slos(
     live_slos: list[CoralogixSLO],
     *,
     existing_e2m_names: set[str],
+    attached_alerts_by_slo_id: dict[str, list[CoralogixAlertDef]],
     managed_by_label: str,
     managed_by_values: frozenset[str],
     prune_orphans: bool,
-) -> tuple[list[PlannedChange], int, dict[str, str]]:
+) -> tuple[list[PlannedChange], int, dict[str, str], set[str]]:
     live_by_name: dict[str, list[CoralogixSLO]] = {}
     unmanaged_count = 0
     for live in live_slos:
@@ -780,12 +955,13 @@ def _plan_slos(
     changes: list[PlannedChange] = []
     live_slo_id_by_name: dict[str, str] = {}
     desired_names: set[str] = set()
+    deleted_slo_ids: set[str] = set()
 
     for desired in desired_slos:
         desired_names.add(desired.name)
         matches = live_by_name.get(desired.name, [])
+        missing_e2ms = tuple(name for name in desired.e2m_names if name not in existing_e2m_names)
         if not matches:
-            missing_e2ms = [name for name in desired.e2m_names if name not in existing_e2m_names]
             if missing_e2ms:
                 changes.append(
                     PlannedChange(
@@ -799,6 +975,7 @@ def _plan_slos(
                         ),
                         resource_type="slo",
                         slo_name=desired.name,
+                        pending_e2m_names=missing_e2ms,
                     )
                 )
                 continue
@@ -881,6 +1058,11 @@ def _plan_slos(
 
         is_reset, categories = classify_slo_change(live_norm, desired_norm)
         if is_reset:
+            e2m_note = (
+                f" (will create new E2M rule(s) {', '.join(missing_e2ms)} first and switch SLO once data flows)"
+                if missing_e2ms
+                else ""
+            )
             changes.append(
                 PlannedChange(
                     action="RESET",
@@ -892,10 +1074,12 @@ def _plan_slos(
                     categories=categories,
                     detail=(
                         "BUDGET RESET: changing SLI, target, or timeFrame starts a new SLO "
-                        "revision with a fresh error budget (no backfill); pass --allow-slo-reset to apply"
+                        f"revision with a fresh error budget (no backfill){e2m_note}; "
+                        "pass --allow-slo-reset to apply"
                     ),
                     resource_type="slo",
                     slo_name=desired.name,
+                    pending_e2m_names=missing_e2ms,
                 )
             )
         else:
@@ -913,19 +1097,56 @@ def _plan_slos(
                 )
             )
 
-    # Orphaned managed SLOs
-    for live in sorted(live_slos, key=lambda item: item.name):
-        if not is_managed_slo(live.raw, managed_by_values):
+    # Orphaned managed SLOs — group by exact name first so duplicates surface as CONFLICT.
+    for name in sorted(live_by_name):
+        if name in desired_names:
             continue
-        if live.name in desired_names:
+        group = live_by_name[name]
+        if not any(is_managed_slo(item.raw, managed_by_values) for item in group):
             continue
-        if prune_orphans:
+        if len(group) > 1:
+            ids = ", ".join(item.id for item in group)
+            changes.append(
+                PlannedChange(
+                    action="CONFLICT",
+                    name=name,
+                    alert_id=ids,
+                    detail=(
+                        f"multiple live SLOs share orphaned name {name!r} "
+                        f"(ids={ids}); deduplicate in Coralogix first"
+                    ),
+                    resource_type="slo",
+                    slo_name=name,
+                )
+            )
+            continue
+
+        live = group[0]
+        attached = attached_alerts_by_slo_id.get(live.id) or []
+        if prune_orphans and not attached:
+            deleted_slo_ids.add(live.id)
             changes.append(
                 PlannedChange(
                     action="DELETE",
                     name=live.name,
                     alert_id=live.id,
                     detail="orphaned managed SLO; deleting because --prune-orphans was passed",
+                    resource_type="slo",
+                    slo_name=live.name,
+                )
+            )
+        elif prune_orphans and attached:
+            alert_ids = ", ".join(sorted(a.id for a in attached))
+            changes.append(
+                PlannedChange(
+                    action="ORPHAN",
+                    name=live.name,
+                    alert_id=live.id,
+                    detail=(
+                        f"orphaned managed SLO kept intact: {len(attached)} live alert(s) remain attached "
+                        f"(alert ids={alert_ids}); Coralogix cascades SLO deletion to attached alerts — "
+                        "delete or detach those alerts first"
+                    ),
                     resource_type="slo",
                     slo_name=live.name,
                 )
@@ -945,7 +1166,7 @@ def _plan_slos(
                 )
             )
 
-    return changes, unmanaged_count, live_slo_id_by_name
+    return changes, unmanaged_count, live_slo_id_by_name, deleted_slo_ids
 
 
 def _plan_slo_alert_one(
@@ -980,12 +1201,18 @@ def _plan_slo_alert_one(
                 ),
                 slo_name=desired.slo_name,
             )
+        # Preserve UI-maintained caseSettings and email recipients if relinking an existing alert.
+        payload = (
+            merge_for_replace(desired.properties, matches[0].properties)
+            if matches
+            else copy.deepcopy(desired.properties)
+        )
         return PlannedChange(
             action="PENDING",
             name=desired.name,
             spec_path=desired.spec_path,
             alert_id=matches[0].id if matches else "",
-            payload=copy.deepcopy(desired.properties),
+            payload=payload,
             detail=f"waiting for SLO {desired.slo_name!r} to be created before linking sloId",
             slo_name=desired.slo_name,
         )
@@ -1085,12 +1312,33 @@ def _plan_orphans(
     orphan_changes: list[PlannedChange] = []
     already_disabled = 0
 
-    for live in sorted(live_alerts, key=lambda alert: str(alert.properties.get("name") or "")):
-        if not is_managed(live.properties, managed_by_values):
-            continue
+    live_by_name: dict[str, list[CoralogixAlertDef]] = {}
+    for live in live_alerts:
         name = str(live.properties.get("name") or "")
+        live_by_name.setdefault(name, []).append(live)
+
+    for name in sorted(live_by_name):
         if name in desired_names or name in skipped_names:
             continue
+        group = live_by_name[name]
+        if not any(is_managed(item.properties, managed_by_values) for item in group):
+            continue
+        if len(group) > 1:
+            ids = ", ".join(item.id for item in group)
+            orphan_changes.append(
+                PlannedChange(
+                    action="CONFLICT",
+                    name=name,
+                    alert_id=ids,
+                    detail=(
+                        f"multiple live alerts share orphaned name {name!r} "
+                        f"(ids={ids}); deduplicate in Coralogix first"
+                    ),
+                )
+            )
+            continue
+
+        live = group[0]
         if not live.properties.get("enabled", True):
             already_disabled += 1
             continue
@@ -1124,14 +1372,20 @@ def emit_plan_warnings(plan: Plan, *, max_auto_disable: int = 3) -> None:
             )
         elif change.action == "ORPHAN":
             print(
-                f"::warning::Orphaned managed SLO left intact (no disable flag): {change.name} "
-                f"(id={change.alert_id}); pass --prune-orphans to delete."
+                f"::warning::Orphaned managed SLO left intact: {change.name} "
+                f"(id={change.alert_id}) — {change.detail}"
             )
     for change in plan.e2m_changes:
-        if change.action == "ORPHAN":
+        if change.action == "RESET":
+            cats = ", ".join(change.categories)
             print(
-                f"::warning::Orphaned managed Events2Metrics rule left intact (no disable flag): "
-                f"{change.name} (id={change.alert_id}); pass --prune-orphans to delete."
+                f"::warning::Events2Metrics SLI filter RESET planned: {change.name} "
+                f"(id={change.alert_id}) [{cats}] — apply will refuse unless --allow-slo-reset is passed."
+            )
+        elif change.action == "ORPHAN":
+            print(
+                f"::warning::Orphaned managed Events2Metrics rule left intact: "
+                f"{change.name} (id={change.alert_id}) — {change.detail}"
             )
     for change in plan.changes:
         if change.action == "DISABLE":
@@ -1171,8 +1425,9 @@ def format_plan_text(plan: Plan, *, heading: str = "Coralogix Alert Plan") -> st
         ec = plan.resource_counts(plan.e2m_changes)
         sc = plan.resource_counts(plan.slo_changes)
         ac = plan.resource_counts(plan.changes)
+        e2m_reset_note = f", {ec['RESET']} reset" if ec["RESET"] else ""
         lines.append(
-            f"Coralogix Events2Metrics Plan: {ec['CREATE']} create, {ec['UPDATE']} update, "
+            f"Coralogix Events2Metrics Plan: {ec['CREATE']} create, {ec['UPDATE']} update{e2m_reset_note}, "
             f"{ec['ORPHAN']} orphan, {ec['DELETE']} delete, {ec['UNCHANGED']} unchanged "
             f"({plan.unmanaged_e2m_count} unmanaged untouched)"
         )
@@ -1226,7 +1481,8 @@ def format_plan_markdown(plan: Plan, *, mode: str) -> str:
             [
                 (
                     f"- **Events2Metrics**: Create `{ec['CREATE']}` · Update `{ec['UPDATE']}` · "
-                    f"Orphan `{ec['ORPHAN']}` · Delete `{ec['DELETE']}` · Unchanged `{ec['UNCHANGED']}`"
+                    f"Reset `{ec['RESET']}` · Orphan `{ec['ORPHAN']}` · "
+                    f"Delete `{ec['DELETE']}` · Unchanged `{ec['UNCHANGED']}`"
                 ),
                 (
                     f"- **SLOs**: Create `{sc['CREATE']}` · Update `{sc['UPDATE']}` · "
@@ -1312,7 +1568,7 @@ def write_step_summary(markdown: str) -> None:
         handle.write(markdown + "\n")
 
 
-def apply_plan(
+def execute_plan(
     plan: Plan,
     backend: AlertsBackend,
     *,
@@ -1322,7 +1578,8 @@ def apply_plan(
     allow_mass_disable: bool = False,
     allow_slo_reset: bool = False,
     allow_orphan_delete: bool = False,
-) -> list[str]:
+) -> ApplyResult:
+    """Apply `plan` and return both status lines and an outcome `Plan` reflecting runtime results."""
     if plan.conflicts:
         raise PartialApplyError(
             "refusing to apply plan with conflicts", applied=[], failed_name=plan.conflicts[0].name
@@ -1330,7 +1587,7 @@ def apply_plan(
     if plan.resets and not allow_slo_reset:
         names = ", ".join(c.name for c in plan.resets)
         raise PartialApplyError(
-            f"refusing to reset error budget on {len(plan.resets)} SLO(s) ({names}); "
+            f"refusing to reset error budget / SLI on {len(plan.resets)} resource(s) ({names}); "
             "changing SLI, target, or timeFrame starts a new revision with no backfill — "
             "pass --allow-slo-reset if intentional",
             applied=[],
@@ -1360,11 +1617,12 @@ def apply_plan(
             failed_name="max_auto_disable",
         )
 
+    outcome = copy.deepcopy(plan)
     results: list[str] = []
 
-    # Phase 1: Events2Metrics CREATE / UPDATE
-    for change in plan.e2m_changes:
-        if change.action not in ("CREATE", "UPDATE"):
+    # Phase 1: Events2Metrics CREATE / UPDATE / RESET
+    for idx, change in enumerate(plan.e2m_changes):
+        if change.action not in ("CREATE", "UPDATE", "RESET"):
             continue
         if e2m_backend is None:
             raise PartialApplyError(
@@ -1375,7 +1633,11 @@ def apply_plan(
         try:
             if change.action == "CREATE":
                 created = e2m_backend.create_e2m(change.payload)
+                outcome.e2m_changes[idx].alert_id = created.id
                 results.append(f"CREATED  [E2M] {change.name} (id={created.id})")
+            elif change.action == "RESET":
+                updated = e2m_backend.replace_e2m(change.alert_id, change.payload)
+                results.append(f"RESET    [E2M] {change.name} (id={updated.id or change.alert_id})")
             else:
                 updated = e2m_backend.replace_e2m(change.alert_id, change.payload)
                 results.append(f"UPDATED  [E2M] {change.name} (id={updated.id or change.alert_id})")
@@ -1390,7 +1652,7 @@ def apply_plan(
     # Phase 2: SLO CREATE / UPDATE / RESET (defer gracefully if metric has no data yet)
     created_slo_ids: dict[str, str] = {}
     deferred_slos: set[str] = set()
-    for change in plan.slo_changes:
+    for idx, change in enumerate(plan.slo_changes):
         if change.action == "PENDING":
             deferred_slos.add(change.name)
             results.append(f"PENDING  [SLO] {change.name} — {change.detail}")
@@ -1403,6 +1665,17 @@ def apply_plan(
                 applied=list(results),
                 failed_name=change.name,
             )
+        # If an approved SLO RESET depends on newly created E2M rules, wait for data before switching.
+        if change.action == "RESET" and change.pending_e2m_names:
+            deferred_slos.add(change.name)
+            detail = (
+                f"new Events2Metrics rule(s) created ({', '.join(change.pending_e2m_names)}); "
+                "re-run apply with --allow-slo-reset once new metrics report data"
+            )
+            outcome.slo_changes[idx].action = "PENDING"
+            outcome.slo_changes[idx].detail = detail
+            results.append(f"PENDING  [SLO] {change.name} — {detail}")
+            continue
         try:
             if change.action == "CREATE":
                 try:
@@ -1410,23 +1683,38 @@ def apply_plan(
                 except CoralogixHttpError as exc:
                     if is_no_metric_data_error(exc):
                         deferred_slos.add(change.name)
+                        detail = "metric not yet reporting data; re-run apply once data flows"
+                        outcome.slo_changes[idx].action = "PENDING"
+                        outcome.slo_changes[idx].detail = detail
                         print(
                             f"::warning::SLO {change.name!r} deferred because metric is not yet "
                             "reporting data; re-run apply once data flows."
                         )
-                        results.append(
-                            f"PENDING  [SLO] {change.name} — metric not yet reporting data; "
-                            "re-run apply once data flows"
-                        )
+                        results.append(f"PENDING  [SLO] {change.name} — {detail}")
                         continue
                     raise
                 created_slo_ids[change.name] = created.id
+                outcome.slo_changes[idx].alert_id = created.id
                 results.append(f"CREATED  [SLO] {change.name} (id={created.id})")
             elif change.action == "UPDATE":
                 updated = slo_backend.replace_slo(change.alert_id, change.payload)
                 results.append(f"UPDATED  [SLO] {change.name} (id={updated.id or change.alert_id})")
             elif change.action == "RESET":
-                updated = slo_backend.replace_slo(change.alert_id, change.payload)
+                try:
+                    updated = slo_backend.replace_slo(change.alert_id, change.payload)
+                except CoralogixHttpError as exc:
+                    if is_no_metric_data_error(exc):
+                        deferred_slos.add(change.name)
+                        detail = "new metric not yet reporting data; re-run apply with --allow-slo-reset once data flows"
+                        outcome.slo_changes[idx].action = "PENDING"
+                        outcome.slo_changes[idx].detail = detail
+                        print(
+                            f"::warning::SLO reset for {change.name!r} deferred because the new "
+                            "metric is not yet reporting data; re-run apply with --allow-slo-reset once data flows."
+                        )
+                        results.append(f"PENDING  [SLO] {change.name} — {detail}")
+                        continue
+                    raise
                 results.append(
                     f"RESET    [SLO] {change.name} (id={updated.id or change.alert_id}) "
                     "(new revision; error budget reset)"
@@ -1440,7 +1728,7 @@ def apply_plan(
             ) from exc
 
     # Phase 3: Alerts CREATE / UPDATE / DISABLE (plus newly-unblocked SLO alerts!)
-    for change in plan.changes:
+    for idx, change in enumerate(plan.changes):
         if change.action == "PENDING":
             resolved_id = created_slo_ids.get(change.slo_name)
             if resolved_id:
@@ -1449,9 +1737,15 @@ def apply_plan(
                 try:
                     if change.alert_id:
                         updated = backend.replace_alert(change.alert_id, payload)
+                        outcome.changes[idx].action = "UPDATE"
+                        outcome.changes[idx].alert_id = updated.id or change.alert_id
+                        outcome.changes[idx].detail = f"linked to newly created SLO {resolved_id}"
                         results.append(f"UPDATED  {change.name} (id={updated.id or change.alert_id})")
                     else:
                         created = backend.create_alert(payload)
+                        outcome.changes[idx].action = "CREATE"
+                        outcome.changes[idx].alert_id = created.id
+                        outcome.changes[idx].detail = f"linked to newly created SLO {resolved_id}"
                         results.append(f"CREATED  {change.name} (id={created.id})")
                 except Exception as exc:
                     raise PartialApplyError(
@@ -1466,6 +1760,7 @@ def apply_plan(
                     if change.slo_name in deferred_slos
                     else change.detail
                 )
+                outcome.changes[idx].detail = reason
                 results.append(f"PENDING  {change.name} — {reason}")
             continue
 
@@ -1474,6 +1769,7 @@ def apply_plan(
         try:
             if change.action == "CREATE":
                 created = backend.create_alert(change.payload)
+                outcome.changes[idx].alert_id = created.id
                 results.append(f"CREATED  {change.name} (id={created.id})")
             elif change.action == "UPDATE":
                 updated = backend.replace_alert(change.alert_id, change.payload)
@@ -1530,7 +1826,30 @@ def apply_plan(
                 failed_name=change.name,
             ) from exc
 
-    return results
+    return ApplyResult(lines=results, plan=outcome)
+
+
+def apply_plan(
+    plan: Plan,
+    backend: AlertsBackend,
+    *,
+    e2m_backend: E2MBackend | None = None,
+    slo_backend: SLOBackend | None = None,
+    max_auto_disable: int = 3,
+    allow_mass_disable: bool = False,
+    allow_slo_reset: bool = False,
+    allow_orphan_delete: bool = False,
+) -> list[str]:
+    return execute_plan(
+        plan,
+        backend,
+        e2m_backend=e2m_backend,
+        slo_backend=slo_backend,
+        max_auto_disable=max_auto_disable,
+        allow_mass_disable=allow_mass_disable,
+        allow_slo_reset=allow_slo_reset,
+        allow_orphan_delete=allow_orphan_delete,
+    ).lines
 
 
 def _read_api_key(env_var: str, purpose: str) -> str:
@@ -1693,7 +2012,7 @@ def run_apply(
         write_step_summary(format_plan_markdown(plan, mode="plan"))
         return 1
     try:
-        applied = apply_plan(
+        result = execute_plan(
             plan,
             backend,
             e2m_backend=e2m_client,
@@ -1709,9 +2028,9 @@ def run_apply(
         print(f"montu apply error: {exc}", file=sys.stderr)
         write_step_summary(format_partial_apply_markdown(exc, len(plan.actionable)))
         return 1
-    for line in applied:
+    for line in result.lines:
         print(f"  {line}")
-    if not applied:
+    if not result.lines:
         print("  No changes needed — live Coralogix matches monitoring.yaml.")
-    write_step_summary(format_plan_markdown(plan, mode="apply"))
+    write_step_summary(format_plan_markdown(result.plan, mode="apply"))
     return 0

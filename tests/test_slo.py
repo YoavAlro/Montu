@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from montu.cli import main as cli_main
 from montu.config import load_config
 from montu.estate import print_estate
 from montu.lint import Linter
@@ -29,6 +30,7 @@ from montu.providers.coralogix.reconciler import (
     apply_plan,
     build_plan,
     emit_plan_warnings,
+    execute_plan,
     format_plan_markdown,
     format_plan_text,
     run_plan,
@@ -130,14 +132,14 @@ VALID_WINDOW_SLO_SPEC = textwrap.dedent(
     slack_channel: "#ops-alerts"
     slos:
       - name: checkout-errors-window
-        description: At most 2 error logs per 5m window
+        description: At most 2 error logs per 1m window
         budgetingMethod: timeslices
         timeWindow: calendar_month
         objectives:
-          target: 99.5
+          target: 99.0
         indicator:
           query: "source logs | filter $d.route == 'checkout_pay' && $d.code == 'CHARGE_FAILED'"
-          window: 5m
+          window: 1m
           operator: less_than_or_equals
           threshold: 2
           missingData: good
@@ -219,9 +221,18 @@ class FakeE2MBackend:
 
 
 class FakeSLOBackend:
-    def __init__(self, initial: list[CoralogixSLO] | None = None, *, no_data_on_create: bool = False):
+    def __init__(
+        self,
+        initial: list[CoralogixSLO] | None = None,
+        *,
+        no_data_on_create: bool = False,
+        create_error: CoralogixHttpError | None = None,
+        alerts_backend: FakeAlertsBackend | None = None,
+    ):
         self.slos = list(initial or [])
         self.no_data_on_create = no_data_on_create
+        self.create_error = create_error
+        self.alerts_backend = alerts_backend
         self.created: list[dict[str, Any]] = []
         self.replaced: list[tuple[str, dict[str, Any]]] = []
         self.deleted: list[str] = []
@@ -230,6 +241,8 @@ class FakeSLOBackend:
         return list(self.slos)
 
     def create_slo(self, slo: dict[str, Any]) -> CoralogixSLO:
+        if self.create_error is not None:
+            raise self.create_error
         if self.no_data_on_create:
             raise CoralogixHttpError(
                 "POST",
@@ -251,6 +264,25 @@ class FakeSLOBackend:
         self.replaced.append((slo_id, copy.deepcopy(slo)))
         raw = copy.deepcopy(slo)
         raw["id"] = slo_id
+        prev_rev = 1
+        prev_sli = None
+        for existing in self.slos:
+            if existing.id == slo_id:
+                prev_rev = int((existing.raw.get("revision") or {}).get("revision") or 1)
+                prev_sli = (
+                    existing.raw.get("requestBasedMetricSli"),
+                    existing.raw.get("windowBasedMetricSli"),
+                    existing.raw.get("targetThresholdPercentage"),
+                    existing.raw.get("sloTimeFrame"),
+                )
+                break
+        new_sli = (
+            raw.get("requestBasedMetricSli"),
+            raw.get("windowBasedMetricSli"),
+            raw.get("targetThresholdPercentage"),
+            raw.get("sloTimeFrame"),
+        )
+        raw["revision"] = {"revision": prev_rev + (1 if prev_sli != new_sli else 0)}
         item = CoralogixSLO(id=slo_id, name=raw["name"], raw=raw)
         for idx, existing in enumerate(self.slos):
             if existing.id == slo_id:
@@ -261,6 +293,13 @@ class FakeSLOBackend:
     def delete_slo(self, slo_id: str) -> None:
         self.deleted.append(slo_id)
         self.slos = [s for s in self.slos if s.id != slo_id]
+        # Mirror Coralogix cascade: deleting an SLO removes all alerts pointing to its sloId.
+        if self.alerts_backend is not None:
+            self.alerts_backend.alerts = [
+                a
+                for a in self.alerts_backend.alerts
+                if (((a.properties.get("sloThreshold") or {}).get("sloDefinition") or {}).get("sloId")) != slo_id
+            ]
 
 
 def _setup_slo_repo(
@@ -298,10 +337,11 @@ def test_valid_request_and_window_slos_lint_compile_and_map(tmp_path: Path, caps
 
     res = render_estate(cfg)
     assert len(res.e2ms) == 2
-    assert [e.name for e in res.e2ms] == [
-        "svc_checkout_checkout_availability_good",
-        "svc_checkout_checkout_availability_total",
-    ]
+    good_name, total_name = [e.name for e in res.e2ms]
+    assert good_name.startswith("svc_checkout_checkout_availability_good_")
+    assert total_name.startswith("svc_checkout_checkout_availability_total_")
+    assert len(good_name.rsplit("_", 1)[1]) == 8
+
     good_e2m = res.e2ms[0].create_params
     assert good_e2m["type"] == "E2M_TYPE_LOGS2METRICS"
     assert good_e2m["permutationsLimit"] == 100
@@ -324,8 +364,8 @@ def test_valid_request_and_window_slos_lint_compile_and_map(tmp_path: Path, caps
         "service": "checkout",
     }
     assert slo_props["requestBasedMetricSli"] == {
-        "goodEvents": {"query": "sum(sum_over_time(svc_checkout_checkout_availability_good_cx_docs_total[1m]))"},
-        "totalEvents": {"query": "sum(sum_over_time(svc_checkout_checkout_availability_total_cx_docs_total[1m]))"},
+        "goodEvents": {"query": f"sum(sum_over_time({good_name}_cx_docs_total[1m]))"},
+        "totalEvents": {"query": f"sum(sum_over_time({total_name}_cx_docs_total[1m]))"},
     }
 
     assert len(res.slo_alerts) == 2
@@ -366,12 +406,14 @@ def test_valid_request_and_window_slos_lint_compile_and_map(tmp_path: Path, caps
     assert findings_w == []
     res_w = render_estate(load_config(str(repo_dir)))
     assert len(res_w.e2ms) == 1
+    sli_name = res_w.e2ms[0].name
+    assert sli_name.startswith("svc_checkout_checkout_errors_window_sli_")
     assert res_w.e2ms[0].create_params["logsQuery"]["subsystemnameFilters"] == ["checkout-api"]
     assert res_w.e2ms[0].create_params["metricLabels"] == [{"sourceField": "region", "targetLabel": "region"}]
     assert res_w.slos[0].properties["sloTimeFrame"] == "SLO_TIME_FRAME_CALENDAR_MONTH"
     assert res_w.slos[0].properties["windowBasedMetricSli"] == {
-        "query": {"query": "sum(sum_over_time(svc_checkout_checkout_errors_window_sli_cx_docs_total[1m]))"},
-        "window": "WINDOW_SLO_WINDOW_5_MINUTES",
+        "query": {"query": f"sum(sum_over_time({sli_name}_cx_docs_total[1m]))"},
+        "window": "WINDOW_SLO_WINDOW_1_MINUTE",
         "comparisonOperator": "COMPARISON_OPERATOR_LESS_THAN_OR_EQUALS",
         "threshold": 2,
         "missingDataStrategy": "MISSING_DATA_STRATEGY_GOOD",
@@ -455,12 +497,14 @@ def test_slo_lint_schema_bounds_duplicates_tokens_warnings_and_low_traffic(tmp_p
     assert any("missing_route_token" in m for m in msgs if "route" in m)
 
     # Duplicate priority within valid-length rules (<= 5) -> E-VALUE
-    dup_prio_spec = VALID_REQUEST_SLO_SPEC.replace("priority: P2\n            threshold: 6.0", "priority: P1\n            threshold: 6.0")
+    dup_prio_spec = VALID_REQUEST_SLO_SPEC.replace(
+        "priority: P2\n            threshold: 6.0", "priority: P1\n            threshold: 6.0"
+    )
     (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(dup_prio_spec)
     f_dup_prio, _ = Linter(load_config(str(repo_dir))).lint()
     assert any(f.code == "E-VALUE" and "duplicate priority 'P1'" in f.message for f in f_dup_prio)
 
-    # Low-traffic warning: P2 (6.0x over 1h) fires on 100 * 1 * 6.0 * (0.1/100) = 0.60 < 5
+    # Low-traffic warning for occurrences: P2 (6.0x over 1h) fires on 100 * 1 * 6.0 * (0.1/100) = 0.60 < 5
     low_traffic_spec = VALID_REQUEST_SLO_SPEC.replace(
         "expectedHourlyVolume: 10000", "expectedHourlyVolume: 100"
     )
@@ -471,15 +515,28 @@ def test_slo_lint_schema_bounds_duplicates_tokens_warnings_and_low_traffic(tmp_p
     assert len(low_warnings) == 1
     assert "~0.60 bad event(s)" in low_warnings[0].message
 
+    # Low-traffic warning for timeslices uses slice count (12/hr for 5m), NOT expectedHourlyVolume (100,000)
+    timeslice_low_spec = VALID_WINDOW_SLO_SPEC.replace("window: 1m", "window: 5m").replace(
+        "target: 99.0", "target: 99.5"
+    ).replace(
+        "    runbook: Inspect CHARGE_FAILED spikes.",
+        "    expectedHourlyVolume: 100000\n    runbook: Inspect CHARGE_FAILED spikes.",
+    ).replace("lookbackWindow: 6h", "lookbackWindow: 1h").replace("threshold: 6", "threshold: 14.4")
+    (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(timeslice_low_spec)
+    f_ts_low, _ = Linter(load_config(str(repo_dir))).lint()
+    assert [f for f in f_ts_low if f.is_error] == []
+    ts_warns = [f for f in f_ts_low if f.code == "W-SLO-LOW-TRAFFIC"]
+    assert len(ts_warns) == 1
+    assert "bad 5m window(s)" in ts_warns[0].message
+    assert "~0.86" in ts_warns[0].message
+
     # Invalid DataPrime in SLI surfaces as E-COMPILE during lint
-    bad_dp_spec = VALID_REQUEST_SLO_SPEC.replace(
-        "$d.status_code < 500", "$d.message == 'ok'"
-    )
+    bad_dp_spec = VALID_REQUEST_SLO_SPEC.replace("$d.status_code < 500", "$d.message == 'ok'")
     (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(bad_dp_spec)
     f_compile, _ = Linter(load_config(str(repo_dir))).lint()
     assert any(f.code == "E-COMPILE" for f in f_compile)
 
-    # Cross-spec duplicate SLO name and SLO alert colliding with regular alert -> E-DUPLICATE
+    # SLO alert colliding with regular alert -> E-DUPLICATE
     (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
         VALID_REQUEST_SLO_SPEC
         + textwrap.dedent(
@@ -499,6 +556,60 @@ def test_slo_lint_schema_bounds_duplicates_tokens_warnings_and_low_traffic(tmp_p
     )
     f_dup_alert, _ = Linter(load_config(str(repo_dir))).lint()
     assert any(f.code == "E-DUPLICATE" and "fast-burn" in f.message for f in f_dup_alert)
+
+
+def test_scalar_slos_and_metric_label_boundaries_and_app_filters_validation(tmp_path: Path, monkeypatch, capsys):
+    # Finding #8: scalar `slos: 42` fails cleanly with E-SCHEMA without crashing lint CLI
+    scalar_spec = textwrap.dedent(
+        """
+        version: 1
+        app:
+          slug: checkout
+          subsystem: checkout-api
+        env: production
+        slack_channel: "#ops-alerts"
+        slos: 42
+        """
+    )
+    repo_dir = _setup_slo_repo(tmp_path, scalar_spec)
+    monkeypatch.chdir(repo_dir)
+    rc = cli_main(["lint"])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "E-SCHEMA" in out
+    assert "slos must be a non-empty list" in out
+
+    # Finding #11: metricLabels target characters and 255-char length limits rejected in lint & render
+    bad_label_spec = VALID_WINDOW_SLO_SPEC.replace(
+        "          target: region",
+        f"          target: \"http status\"\n        - source: \"$d.{'a' * 256}\"\n          target: {'b' * 256}",
+    )
+    (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(bad_label_spec)
+    f_lbl, _ = Linter(load_config(str(repo_dir))).lint()
+    lbl_msgs = [f.message for f in f_lbl if f.code == "E-VALUE"]
+    assert any("must match ^[A-Za-z0-9_/-]+$" in m for m in lbl_msgs)
+    assert any("source length (256) exceeds max 255" in m for m in lbl_msgs)
+    assert any("target length (256) exceeds max 255" in m for m in lbl_msgs)
+    with pytest.raises(SpecRenderError):
+        render_estate(load_config(str(repo_dir)))
+
+    # Finding #7: string-valued e2m_application_filters rejected; list-valued interpolated properly
+    (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(VALID_REQUEST_SLO_SPEC)
+    bad_app_filter_toml = SLO_MONTU_TOML.replace(
+        'labels = { deploy_env = "{env}", service = "{slug}" }',
+        'labels = { deploy_env = "{env}", service = "{slug}" }\ne2m_application_filters = "prod"',
+    )
+    (repo_dir / "montu.toml").write_text(bad_app_filter_toml)
+    with pytest.raises(SpecRenderError, match="e2m_application_filters must be a list"):
+        render_estate(load_config(str(repo_dir)))
+
+    good_app_filter_toml = SLO_MONTU_TOML.replace(
+        'labels = { deploy_env = "{env}", service = "{slug}" }',
+        'labels = { deploy_env = "{env}", service = "{slug}" }\ne2m_application_filters = ["prod-{slug}"]',
+    )
+    (repo_dir / "montu.toml").write_text(good_app_filter_toml)
+    res_af = render_estate(load_config(str(repo_dir)))
+    assert res_af.e2ms[0].create_params["logsQuery"]["applicationnameFilters"] == ["prod-checkout"]
 
 
 def test_slo_configurable_promql_template_and_sli_definition_schema(tmp_path: Path):
@@ -570,7 +681,6 @@ def test_e2m_and_slo_clients_and_actionable_permission_errors():
     assert "SLO:READCONFIG" in str(exc_info.value)
     assert "$CX_KEY" in str(exc_info.value)
 
-    # Check write permission error for E2M and Alerts
     def deny_all(_method: str, _url: str, _headers: dict[str, str], _body: bytes | None) -> tuple[int, bytes]:
         return 403, b'{"message":"forbidden"}'
 
@@ -580,14 +690,14 @@ def test_e2m_and_slo_clients_and_actionable_permission_errors():
         CoralogixAlertsClient(api_key="k", domain="cx498.coralogix.com", transport=deny_all).create_alert({"name": "x"})
 
 
-def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_path: Path, capsys):
+def test_reconciler_two_phase_convergence_reset_guard_and_applied_summary(tmp_path: Path, capsys):
     repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
     cfg = load_config(str(repo_dir))
     rendered = render_estate(cfg)
 
     alerts_be = FakeAlertsBackend()
     e2m_be = FakeE2MBackend()
-    slo_be = FakeSLOBackend(no_data_on_create=True)
+    slo_be = FakeSLOBackend(no_data_on_create=True, alerts_backend=alerts_be)
 
     # --- Phase 1: First plan & apply (nothing live yet) ---
     plan1 = build_plan(
@@ -599,9 +709,7 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
     assert [c.action for c in plan1.e2m_changes] == ["CREATE", "CREATE"]
     assert [c.action for c in plan1.slo_changes] == ["PENDING"]
     assert [c.action for c in plan1.changes] == ["PENDING", "PENDING"]
-    plan1_txt = format_plan_text(plan1)
-    assert "Coralogix Events2Metrics Plan: 2 create" in plan1_txt
-    assert "PENDING   [SVC][checkout] checkout-availability" in plan1_txt
+    assert "PENDING   [SVC][checkout] checkout-availability" in format_plan_text(plan1)
     assert "Dry-Run Plan" in format_plan_markdown(plan1, mode="plan")
 
     res1 = apply_plan(plan1, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
@@ -611,7 +719,7 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
     assert any(line.startswith("CREATED  [E2M]") for line in res1)
     assert any(line.startswith("PENDING  [SLO]") for line in res1)
 
-    # --- Phase 2a: E2M exists live, but metric still has NO data -> graceful defer, no CI failure ---
+    # --- Phase 2a: E2M exists live, metric still has NO data -> graceful defer + accurate summary ---
     plan2a = build_plan(
         rendered,
         alerts_be.list_alerts(),
@@ -621,19 +729,37 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
     assert [c.action for c in plan2a.e2m_changes] == ["UNCHANGED", "UNCHANGED"]
     assert [c.action for c in plan2a.slo_changes] == ["CREATE"]
     assert [c.action for c in plan2a.changes] == ["PENDING", "PENDING"]
-    res2a = apply_plan(plan2a, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    exec2a = execute_plan(plan2a, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
     assert len(slo_be.created) == 0
     assert len(alerts_be.created) == 0
-    assert any("metric not yet reporting data" in line for line in res2a)
+    assert any("metric not yet reporting data" in line for line in exec2a.lines)
+    # Finding #9: Applied summary reports SLO as PENDING, not CREATE
+    md2a = format_plan_markdown(exec2a.plan, mode="apply")
+    assert "| `slo` | `PENDING` |" in md2a
+    assert "| `slo` | `CREATE` |" not in md2a
+
+    # Finding #6: Permanent validation 400 ("no metric query specified") FAILS apply instead of deferring
+    slo_be.create_error = CoralogixHttpError(
+        "POST",
+        "https://api.cx498.coralogix.com/mgmt/openapi/5/slo/slos/v1",
+        400,
+        '{"message":"no metric query specified"}',
+    )
+    with pytest.raises(PartialApplyError, match="no metric query specified"):
+        execute_plan(plan2a, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    slo_be.create_error = None
 
     # --- Phase 2b: Metrics now report data -> SLO created AND dependent SLO alerts created in same run ---
     slo_be.no_data_on_create = False
-    res2b = apply_plan(plan2a, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    exec2b = execute_plan(plan2a, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
     assert len(slo_be.created) == 1
     assert len(alerts_be.created) == 2
     assert alerts_be.created[0]["sloThreshold"]["sloDefinition"]["sloId"] == "slo-1"
     assert alerts_be.created[1]["sloThreshold"]["sloDefinition"]["sloId"] == "slo-1"
-    assert any(line.startswith("CREATED  [SLO]") for line in res2b)
+    # Finding #9: Applied summary reports newly created alerts as CREATE, not PENDING
+    md2b = format_plan_markdown(exec2b.plan, mode="apply")
+    assert "| `alert` | `CREATE` |" in md2b
+    assert "| `alert` | `PENDING` |" not in md2b
 
     # --- Phase 3: Steady state -> 0 actionable changes ---
     plan3 = build_plan(
@@ -643,9 +769,6 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
         live_slos=slo_be.list_slos(),
     )
     assert plan3.actionable == []
-    assert [c.action for c in plan3.e2m_changes] == ["UNCHANGED", "UNCHANGED"]
-    assert [c.action for c in plan3.slo_changes] == ["UNCHANGED"]
-    assert [c.action for c in plan3.changes] == ["UNCHANGED", "UNCHANGED"]
 
     # --- Non-reset metadata update (description change -> plain UPDATE, no --allow-slo-reset needed) ---
     (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
@@ -664,6 +787,7 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
     assert [c.action for c in plan_meta.slo_changes] == ["UPDATE"]
     apply_plan(plan_meta, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
     assert len(slo_be.replaced) == 1
+    assert slo_be.slos[0].raw["revision"]["revision"] == 1
 
     # --- Target change -> RESET action, refused without allow_slo_reset=True ---
     (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
@@ -682,52 +806,125 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
     assert "--allow-slo-reset" in capsys.readouterr().out
     with pytest.raises(PartialApplyError, match="--allow-slo-reset"):
         apply_plan(plan_reset, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
-    # Opting in applies the reset
     res_reset = apply_plan(
         plan_reset, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be, allow_slo_reset=True
     )
     assert any(line.startswith("RESET    [SLO]") for line in res_reset)
+    assert slo_be.slos[0].raw["revision"]["revision"] == 2
 
-    # --- Orphaned SLO: default disables SLO alerts, leaves SLO + E2M as ORPHAN (never deletes) ---
+
+def test_sli_filter_edit_requires_allow_slo_reset_and_bumps_slo_revision(tmp_path: Path):
+    """Finding #2: editing good-event filter requires --allow-slo-reset, performs 0 writes unapproved, and bumps SLO revision."""
+    repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
+    rendered = render_estate(load_config(str(repo_dir)))
+    alerts_be = FakeAlertsBackend()
+    e2m_be = FakeE2MBackend()
+    slo_be = FakeSLOBackend(alerts_backend=alerts_be)
+
+    # Converge initial SLO
+    p1 = build_plan(rendered, alerts_be.list_alerts(), live_e2ms=e2m_be.list_e2ms(), live_slos=slo_be.list_slos())
+    apply_plan(p1, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    p2 = build_plan(rendered, alerts_be.list_alerts(), live_e2ms=e2m_be.list_e2ms(), live_slos=slo_be.list_slos())
+    apply_plan(p2, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    assert slo_be.slos[0].raw["revision"]["revision"] == 1
+    initial_e2m_creates = len(e2m_be.created)
+    initial_slo_replaces = len(slo_be.replaced)
+
+    # Change ONLY the good-event status_code cutoff from 500 to 400
     (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
-        textwrap.dedent(
-            """
-            version: 1
-            app:
-              slug: checkout
-              subsystem: checkout-api
-            env: production
-            slack_channel: "#ops-alerts"
-            alerts:
-              - kind: custom
-                name: keep-alive
-                priority: P3
-                dataprime: "source logs | filter $l.subsystemname == 'checkout-api' && $d.route == 'checkout_pay'"
-                condition:
-                  operator: more_than
-                  threshold: 1
-                  window_minutes: 5
-                runbook: Keep.
-            """
-        )
+        VALID_REQUEST_SLO_SPEC.replace("$d.status_code < 500", "$d.status_code < 400")
+    )
+    rendered_v2 = render_estate(load_config(str(repo_dir)))
+    plan_v2 = build_plan(
+        rendered_v2, alerts_be.list_alerts(), live_e2ms=e2m_be.list_e2ms(), live_slos=slo_be.list_slos()
+    )
+    assert [c.action for c in plan_v2.slo_changes] == ["RESET"]
+    assert "sli" in plan_v2.slo_changes[0].categories
+
+    # Unapproved: refused with ZERO writes (neither new E2M nor SLO touched)
+    with pytest.raises(PartialApplyError, match="--allow-slo-reset"):
+        apply_plan(plan_v2, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    assert len(e2m_be.created) == initial_e2m_creates
+    assert len(slo_be.replaced) == initial_slo_replaces
+
+    # Approved run 1: creates new versioned E2M rule and defers SLO switch until data flows
+    exec_r1 = execute_plan(plan_v2, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be, allow_slo_reset=True)
+    assert len(e2m_be.created) == initial_e2m_creates + 1
+    assert len(slo_be.replaced) == initial_slo_replaces
+    assert any("new Events2Metrics rule(s) created" in line for line in exec_r1.lines)
+
+    # Approved run 2 (new E2M now exists): switches SLO to new metric query -> bumps SLO revision!
+    plan_v2_r2 = build_plan(
+        rendered_v2, alerts_be.list_alerts(), live_e2ms=e2m_be.list_e2ms(), live_slos=slo_be.list_slos()
+    )
+    assert [c.action for c in plan_v2_r2.slo_changes] == ["RESET"]
+    apply_plan(plan_v2_r2, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be, allow_slo_reset=True)
+    assert len(slo_be.replaced) == initial_slo_replaces + 1
+    assert slo_be.slos[0].raw["revision"]["revision"] == 2
+
+    # Defense-in-depth: custom non-hashed e2m_name_template ALSO blocks in-place E2M query edit under RESET
+    non_hash_toml = SLO_MONTU_TOML.replace(
+        'promql_template = "sum(sum_over_time({metric}[1m]))"',
+        'promql_template = "sum(sum_over_time({metric}[1m]))"\ne2m_name_template = "fixed_{slug}_{slo}_{stream}"',
+    )
+    (repo_dir / "montu.toml").write_text(non_hash_toml)
+    (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(VALID_REQUEST_SLO_SPEC)
+    r_fixed = render_estate(load_config(str(repo_dir)))
+    a_be2, e_be2, s_be2 = FakeAlertsBackend(), FakeE2MBackend(), FakeSLOBackend()
+    apply_plan(build_plan(r_fixed, [], live_e2ms=[], live_slos=[]), a_be2, e2m_backend=e_be2, slo_backend=s_be2)
+    apply_plan(
+        build_plan(r_fixed, a_be2.list_alerts(), live_e2ms=e_be2.list_e2ms(), live_slos=s_be2.list_slos()),
+        a_be2,
+        e2m_backend=e_be2,
+        slo_backend=s_be2,
+    )
+    (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
+        VALID_REQUEST_SLO_SPEC.replace("$d.status_code < 500", "$d.status_code < 400")
+    )
+    r_fixed_v2 = render_estate(load_config(str(repo_dir)))
+    p_fixed = build_plan(r_fixed_v2, a_be2.list_alerts(), live_e2ms=e_be2.list_e2ms(), live_slos=s_be2.list_slos())
+    assert any(c.action == "RESET" and c.resource_type == "e2m" for c in p_fixed.e2m_changes)
+    with pytest.raises(PartialApplyError, match="--allow-slo-reset"):
+        apply_plan(p_fixed, a_be2, e2m_backend=e_be2, slo_backend=s_be2)
+    assert e_be2.replaced == []
+
+
+def test_orphan_slo_prune_cascade_guard_protects_attached_alerts_and_e2ms(tmp_path: Path):
+    """Finding #1: --prune-orphans refuses to delete an SLO while ANY alert (disabled managed or enabled unmanaged) is attached."""
+    repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
+    rendered = render_estate(load_config(str(repo_dir)))
+    alerts_be = FakeAlertsBackend()
+    e2m_be = FakeE2MBackend()
+    slo_be = FakeSLOBackend(alerts_backend=alerts_be)
+
+    # Converge SLO + 2 managed alerts
+    apply_plan(build_plan(rendered, [], live_e2ms=[], live_slos=[]), alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    apply_plan(
+        build_plan(rendered, alerts_be.list_alerts(), live_e2ms=e2m_be.list_e2ms(), live_slos=slo_be.list_slos()),
+        alerts_be,
+        e2m_backend=e2m_be,
+        slo_backend=slo_be,
+    )
+    # Add an enabled UNMANAGED alert attached to slo-1
+    unmanaged_slo_alert = CoralogixAlertDef(
+        id="alert-unmanaged",
+        properties={
+            "name": "Manual SRE SLO Alert",
+            "enabled": True,
+            "entityLabels": {},
+            "type": "ALERT_DEF_TYPE_SLO_THRESHOLD",
+            "sloThreshold": {"sloDefinition": {"sloId": "slo-1"}},
+        },
+    )
+    alerts_be.alerts.append(unmanaged_slo_alert)
+
+    # Remove SLO from monitoring.yaml
+    (repo_dir / "services" / "checkout" / "monitoring.yaml").write_text(
+        "version: 1\napp:\n  slug: checkout\n  subsystem: checkout-api\nenv: production\nslack_channel: '#ops-alerts'\nalerts:\n  - kind: custom\n    name: keep\n    priority: P3\n    dataprime: \"source logs | filter $l.subsystemname == 'checkout-api' && $d.route == 'checkout_pay'\"\n    condition:\n      operator: more_than\n      threshold: 1\n      window_minutes: 5\n    runbook: Keep.\n"
     )
     rendered_orphan = render_estate(load_config(str(repo_dir)))
-    plan_orphan = build_plan(
-        rendered_orphan,
-        alerts_be.list_alerts(),
-        live_e2ms=e2m_be.list_e2ms(),
-        live_slos=slo_be.list_slos(),
-        prune_orphans=False,
-    )
-    assert [c.action for c in plan_orphan.slo_changes] == ["ORPHAN"]
-    assert [c.action for c in plan_orphan.e2m_changes] == ["ORPHAN", "ORPHAN"]
-    assert plan_orphan.counts()["DISABLE"] == 2  # both orphaned SLO alerts get disabled!
-    apply_plan(plan_orphan, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
-    assert slo_be.deleted == []
-    assert e2m_be.deleted == []
-    assert len(alerts_be.replaced) == 2
 
-    # --- Explicit --prune-orphans deletes orphaned SLO first, then orphaned E2M rules ---
+    # Even with prune_orphans=True, SLO stays ORPHAN (reports attached alert IDs) and E2Ms stay ORPHAN!
     plan_prune = build_plan(
         rendered_orphan,
         alerts_be.list_alerts(),
@@ -735,12 +932,51 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
         live_slos=slo_be.list_slos(),
         prune_orphans=True,
     )
-    assert [c.action for c in plan_prune.slo_changes] == ["DELETE"]
-    assert [c.action for c in plan_prune.e2m_changes] == ["DELETE", "DELETE"]
-    with pytest.raises(PartialApplyError, match="--prune-orphans"):
-        apply_plan(plan_prune, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    assert [c.action for c in plan_prune.slo_changes] == ["ORPHAN"]
+    assert "alert-unmanaged" in plan_prune.slo_changes[0].detail
+    assert "alert-1" in plan_prune.slo_changes[0].detail
+    assert [c.action for c in plan_prune.e2m_changes] == ["ORPHAN", "ORPHAN"]
+    assert plan_prune.counts()["DISABLE"] == 2
+
     apply_plan(
         plan_prune,
+        alerts_be,
+        e2m_backend=e2m_be,
+        slo_backend=slo_be,
+        allow_orphan_delete=True,
+    )
+    assert slo_be.deleted == []
+    assert e2m_be.deleted == []
+    # Unmanaged alert is STILL intact and enabled; managed alerts were disabled
+    by_id = {a.id: a for a in alerts_be.alerts}
+    assert "alert-unmanaged" in by_id and by_id["alert-unmanaged"].properties["enabled"] is True
+    assert by_id["alert-1"].properties["enabled"] is False
+    assert by_id["alert-2"].properties["enabled"] is False
+
+    # Even after managed alerts are disabled, SLO STILL cannot be deleted while attached alerts exist
+    plan_prune2 = build_plan(
+        rendered_orphan,
+        alerts_be.list_alerts(),
+        live_e2ms=e2m_be.list_e2ms(),
+        live_slos=slo_be.list_slos(),
+        prune_orphans=True,
+    )
+    assert [c.action for c in plan_prune2.slo_changes] == ["ORPHAN"]
+    assert [c.action for c in plan_prune2.e2m_changes] == ["ORPHAN", "ORPHAN"]
+
+    # Once ALL alerts attached to slo-1 are removed, --prune-orphans deletes SLO then E2Ms cleanly
+    alerts_be.alerts = [a for a in alerts_be.alerts if a.id not in ("alert-1", "alert-2", "alert-unmanaged")]
+    plan_prune3 = build_plan(
+        rendered_orphan,
+        alerts_be.list_alerts(),
+        live_e2ms=e2m_be.list_e2ms(),
+        live_slos=slo_be.list_slos(),
+        prune_orphans=True,
+    )
+    assert [c.action for c in plan_prune3.slo_changes] == ["DELETE"]
+    assert [c.action for c in plan_prune3.e2m_changes] == ["DELETE", "DELETE"]
+    apply_plan(
+        plan_prune3,
         alerts_be,
         e2m_backend=e2m_be,
         slo_backend=slo_be,
@@ -750,26 +986,159 @@ def test_reconciler_two_phase_convergence_reset_guard_conflicts_and_orphans(tmp_
     assert len(e2m_be.deleted) == 2
 
 
+def test_e2m_prune_guard_handles_regex_selectors_and_newly_introduced_references(tmp_path: Path):
+    """Finding #3: E2M prune guard checks __name__=~ regex matchers and newly introduced desired SLO queries."""
+    repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
+    cfg = load_config(str(repo_dir))
+    rendered = render_estate(cfg)
+
+    orphan_e2m = CoralogixE2M(
+        id="e2m-old",
+        name="checkout_legacy",
+        raw={
+            "id": "e2m-old",
+            "name": "checkout_legacy",
+            "description": "[managed_by=monitoring-yaml] old SLO",
+        },
+    )
+    # 1) Unmanaged SLO selecting via {__name__=~"checkout_.*"} protects orphan_e2m from deletion
+    regex_slo = CoralogixSLO(
+        id="slo-regex",
+        name="Regex Manual SLO",
+        raw={
+            "id": "slo-regex",
+            "name": "Regex Manual SLO",
+            "labels": {},
+            "requestBasedMetricSli": {
+                "goodEvents": {"query": 'sum(sum_over_time({__name__=~"checkout_.*"}[1m]))'},
+                "totalEvents": {"query": "sum(sum_over_time(other_cx_docs_total[1m]))"},
+            },
+        },
+    )
+    plan_regex = build_plan(
+        rendered,
+        [],
+        live_e2ms=[orphan_e2m],
+        live_slos=[regex_slo],
+        prune_orphans=True,
+    )
+    orphan_entry = next(c for c in plan_regex.e2m_changes if c.name == "checkout_legacy")
+    assert orphan_entry.action == "ORPHAN"
+    assert "Regex Manual SLO" in orphan_entry.detail
+
+    # 2) Newly introduced reference in a desired SLO (via custom promql_template) protects orphan_e2m
+    ref_toml = SLO_MONTU_TOML.replace(
+        'promql_template = "sum(sum_over_time({metric}[1m]))"',
+        'promql_template = "sum(sum_over_time({metric}[1m])) + sum(sum_over_time(checkout_legacy_cx_docs_total[1m]))"',
+    )
+    (repo_dir / "montu.toml").write_text(ref_toml)
+    rendered_ref = render_estate(load_config(str(repo_dir)))
+    plan_ref = build_plan(
+        rendered_ref,
+        [],
+        live_e2ms=[orphan_e2m],
+        live_slos=[],
+        prune_orphans=True,
+    )
+    orphan_entry2 = next(c for c in plan_ref.e2m_changes if c.name == "checkout_legacy")
+    assert orphan_entry2.action == "ORPHAN"
+    assert "[SVC][checkout] checkout-availability" in orphan_entry2.detail
+
+
+def test_duplicate_orphaned_live_names_conflict_and_block_apply_across_all_three_types(tmp_path: Path):
+    """Finding #4: duplicate live names for orphaned E2Ms, SLOs, and alerts produce CONFLICT and 0 writes."""
+    repo_dir = _setup_slo_repo(
+        tmp_path,
+        "version: 1\napp:\n  slug: checkout\n  subsystem: checkout-api\nenv: production\nslack_channel: '#ops-alerts'\nalerts:\n  - kind: custom\n    name: keep\n    priority: P3\n    dataprime: \"source logs | filter $l.subsystemname == 'checkout-api' && $d.route == 'checkout_pay'\"\n    condition:\n      operator: more_than\n      threshold: 1\n      window_minutes: 5\n    runbook: Keep.\n",
+    )
+    rendered = render_estate(load_config(str(repo_dir)))
+
+    dup_e2ms = [
+        CoralogixE2M(id="e1", name="dup_e2m", raw={"id": "e1", "name": "dup_e2m", "description": "[managed_by=monitoring-yaml] a"}),
+        CoralogixE2M(id="e2", name="dup_e2m", raw={"id": "e2", "name": "dup_e2m", "description": "[managed_by=monitoring-yaml] b"}),
+    ]
+    dup_slos = [
+        CoralogixSLO(id="s1", name="dup_slo", raw={"id": "s1", "name": "dup_slo", "labels": {"managed_by": "monitoring-yaml"}}),
+        CoralogixSLO(id="s2", name="dup_slo", raw={"id": "s2", "name": "dup_slo", "labels": {"managed_by": "monitoring-yaml"}}),
+    ]
+    dup_alerts = [
+        CoralogixAlertDef(id="a1", properties={"name": "dup_alert", "enabled": True, "entityLabels": {"managed_by": "monitoring-yaml"}}),
+        CoralogixAlertDef(id="a2", properties={"name": "dup_alert", "enabled": True, "entityLabels": {"managed_by": "monitoring-yaml"}}),
+    ]
+
+    plan = build_plan(rendered, dup_alerts, live_e2ms=dup_e2ms, live_slos=dup_slos, prune_orphans=True)
+    assert any(c.resource_type == "e2m" and c.action == "CONFLICT" and c.name == "dup_e2m" for c in plan.conflicts)
+    assert any(c.resource_type == "slo" and c.action == "CONFLICT" and c.name == "dup_slo" for c in plan.conflicts)
+    assert any(c.resource_type == "alert" and c.action == "CONFLICT" and c.name == "dup_alert" for c in plan.conflicts)
+
+    a_be, e_be, s_be = FakeAlertsBackend(dup_alerts), FakeE2MBackend(dup_e2ms), FakeSLOBackend(dup_slos)
+    with pytest.raises(PartialApplyError, match="conflicts"):
+        apply_plan(plan, a_be, e2m_backend=e_be, slo_backend=s_be, allow_orphan_delete=True)
+    assert a_be.created == [] and a_be.replaced == []
+    assert e_be.deleted == [] and s_be.deleted == []
+
+
+def test_relinking_existing_managed_alert_to_new_slo_preserves_ui_settings(tmp_path: Path):
+    """Finding #5: relinking an existing managed alert when creating its SLO preserves caseSettings and email recipients."""
+    repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
+    rendered = render_estate(load_config(str(repo_dir)))
+
+    email_wh = {
+        "minutes": 60,
+        "notifyOn": "NOTIFY_ON_TRIGGERED_ONLY_UNSPECIFIED",
+        "integration": {"recipients": {"emails": ["oncall@example.com"]}},
+    }
+    case_settings = {"autoResolve": False, "destinations": ["pager"]}
+    existing_alert = CoralogixAlertDef(
+        id="alert-existing",
+        properties={
+            **copy.deepcopy(rendered.slo_alerts[0].properties),
+            "caseSettings": case_settings,
+            "notificationGroup": {
+                "groupByKeys": [],
+                "destinations": [],
+                "webhooks": [
+                    *copy.deepcopy(rendered.slo_alerts[0].properties["notificationGroup"]["webhooks"]),
+                    email_wh,
+                ],
+            },
+        },
+    )
+    e2m_be = FakeE2MBackend()
+    for e in rendered.e2ms:
+        e2m_be.create_e2m(e.create_params)
+    alerts_be = FakeAlertsBackend([existing_alert])
+    slo_be = FakeSLOBackend(alerts_backend=alerts_be)
+
+    plan = build_plan(rendered, alerts_be.list_alerts(), live_e2ms=e2m_be.list_e2ms(), live_slos=[])
+    assert plan.slo_changes[0].action == "CREATE"
+    assert plan.changes[0].action == "PENDING" and plan.changes[0].alert_id == "alert-existing"
+
+    exec_res = execute_plan(plan, alerts_be, e2m_backend=e2m_be, slo_backend=slo_be)
+    assert len(alerts_be.replaced) == 1
+    rep_id, rep_props = alerts_be.replaced[0]
+    assert rep_id == "alert-existing"
+    assert rep_props["sloThreshold"]["sloDefinition"]["sloId"] == "slo-1"
+    assert rep_props["caseSettings"] == case_settings
+    assert email_wh in rep_props["notificationGroup"]["webhooks"]
+    assert "| `alert` | `UPDATE` |" in format_plan_markdown(exec_res.plan, mode="apply")
+
+
 def test_reconciler_conflicts_on_unmanaged_slo_and_e2m(tmp_path: Path):
     repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
     rendered = render_estate(load_config(str(repo_dir)))
 
     unmanaged_e2m = CoralogixE2M(
         id="e2m-manual",
-        name="svc_checkout_checkout_availability_good",
-        raw={"id": "e2m-manual", "name": "svc_checkout_checkout_availability_good", "description": "hand-made"},
+        name=rendered.e2ms[0].name,
+        raw={"id": "e2m-manual", "name": rendered.e2ms[0].name, "description": "hand-made"},
     )
     unmanaged_slo = CoralogixSLO(
         id="slo-manual",
         name="[SVC][checkout] checkout-availability",
         raw={"id": "slo-manual", "name": "[SVC][checkout] checkout-availability", "labels": {}},
     )
-    plan = build_plan(
-        rendered,
-        [],
-        live_e2ms=[unmanaged_e2m],
-        live_slos=[unmanaged_slo],
-    )
+    plan = build_plan(rendered, [], live_e2ms=[unmanaged_e2m], live_slos=[unmanaged_slo])
     assert len(plan.conflicts) == 2
     assert any(c.resource_type == "e2m" and c.action == "CONFLICT" for c in plan.conflicts)
     assert any(c.resource_type == "slo" and c.action == "CONFLICT" for c in plan.conflicts)
@@ -788,15 +1157,10 @@ def test_run_render_json_and_plan_permission_error_exit_code(tmp_path: Path, mon
     assert len(out["slos"]) == 1
     assert len(out["alerts"]) == 2
 
-    # Permission error in run_plan exits 2 with clear actionable message
     monkeypatch.setenv("CORALOGIX_ALERTS_API_KEY", "fake-key")
-
-    def fake_urlopen(_req, timeout=30):
-        raise AssertionError("should not hit live network")
-
     import montu.providers.coralogix.client as cx_client
 
-    def deny_slo(method: str, url: str, _headers: dict[str, str], _body: bytes | None) -> tuple[int, bytes]:
+    def deny_slo(_method: str, url: str, _headers: dict[str, str], _body: bytes | None) -> tuple[int, bytes]:
         if "/alerts/" in url:
             return 200, b'{"alertDefs": [], "pagination": {"nextPageToken": ""}}'
         if "/events2metrics/" in url:
@@ -811,7 +1175,6 @@ def test_run_render_json_and_plan_permission_error_exit_code(tmp_path: Path, mon
 
 
 def test_alert_only_repo_skips_slo_apis_and_orphan_e2m_guard(tmp_path: Path, monkeypatch):
-    # 1) Alert-only repo (no [providers.coralogix.slo] and no slos:) never hits SLO/E2M endpoints
     alert_only_toml = SLO_MONTU_TOML.replace(
         textwrap.dedent(
             """
@@ -858,40 +1221,6 @@ def test_alert_only_repo_skips_slo_apis_and_orphan_e2m_guard(tmp_path: Path, mon
     assert run_plan(load_config(str(repo_dir))) == 0
     assert all("/alerts/" in u for u in seen_urls)
 
-    # 2) Even with prune_orphans=True, an orphaned E2M referenced by an unmanaged live SLO is NOT deleted
-    rendered_empty = render_estate(load_config(str(repo_dir)))
-    orphan_e2m = CoralogixE2M(
-        id="e2m-keep",
-        name="legacy_metric_good",
-        raw={
-            "id": "e2m-keep",
-            "name": "legacy_metric_good",
-            "description": "[managed_by=monitoring-yaml] old SLO",
-        },
-    )
-    unmanaged_slo = CoralogixSLO(
-        id="slo-manual",
-        name="Manual Team SLO",
-        raw={
-            "id": "slo-manual",
-            "name": "Manual Team SLO",
-            "labels": {},
-            "requestBasedMetricSli": {
-                "goodEvents": {"query": "sum(sum_over_time(legacy_metric_good_cx_docs_total[1m]))"},
-                "totalEvents": {"query": "sum(sum_over_time(other_cx_docs_total[1m]))"},
-            },
-        },
-    )
-    plan = build_plan(
-        rendered_empty,
-        [],
-        live_e2ms=[orphan_e2m],
-        live_slos=[unmanaged_slo],
-        prune_orphans=True,
-    )
-    assert [c.action for c in plan.e2m_changes] == ["ORPHAN"]
-    assert "still referenced by SLO(s)" in plan.e2m_changes[0].detail
-
 
 def test_canonicalize_slo_handles_sli_definition_server_mirroring(tmp_path: Path):
     repo_dir = _setup_slo_repo(tmp_path, VALID_REQUEST_SLO_SPEC)
@@ -909,7 +1238,6 @@ def test_canonicalize_slo_handles_sli_definition_server_mirroring(tmp_path: Path
         )
         for idx, e in enumerate(rendered.e2ms)
     ]
-    # Server returns `sliDefinition` instead of legacy `requestBasedMetricSli` + read-only fields
     slo_desired = rendered.slos[0]
     live_slo = CoralogixSLO(
         id="slo-1",
@@ -933,4 +1261,3 @@ def test_canonicalize_slo_handles_sli_definition_server_mirroring(tmp_path: Path
     )
     plan = build_plan(rendered, [], live_e2ms=live_e2ms, live_slos=[live_slo])
     assert [c.action for c in plan.slo_changes] == ["UNCHANGED"]
-

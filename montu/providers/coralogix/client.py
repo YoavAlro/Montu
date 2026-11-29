@@ -1,4 +1,4 @@
-"""Stdlib HTTP client for Coralogix Alert Definitions v3 (`pyyaml`-only dependency tree)."""
+"""Stdlib HTTP clients for Coralogix OpenAPI v5 (AlertDefs v3, Events2Metrics v2, SLOs v1)."""
 
 from __future__ import annotations
 
@@ -17,14 +17,92 @@ _IDEMPOTENT_RETRIES = 3
 
 TransportFn = Callable[[str, str, dict[str, str], bytes | None], tuple[int, bytes]]
 
+# Documented Coralogix RBAC permissions per OpenAPI v5 service and operation type.
+SERVICE_PERMISSIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "alerts": {
+        "read": ("alerts:ReadConfig",),
+        "write": ("alerts:UpdateConfig",),
+    },
+    "events2metrics": {
+        "read": ("LOGS.EVENTS2METRICS:READCONFIG",),
+        "write": ("LOGS.EVENTS2METRICS:UPDATECONFIG",),
+    },
+    "slos": {
+        "read": ("SLO:READCONFIG",),
+        "write": ("SLO:UPDATECONFIG",),
+    },
+}
+
+_NO_METRIC_DATA_PHRASES = (
+    "no data",
+    "no metric",
+    "metric not found",
+    "metrics not found",
+    "metric does not exist",
+    "no time series",
+    "no series",
+    "empty result",
+    "no results",
+    "not reporting",
+)
+
 
 class CoralogixHttpError(RuntimeError):
-    """HTTP status failure returned by Coralogix AlertDefs v3."""
+    """HTTP status failure returned by a Coralogix OpenAPI v5 service."""
 
     def __init__(self, method: str, url: str, status_code: int, body_text: str):
         super().__init__(f"Coralogix {method} {url} failed with HTTP {status_code}: {body_text}")
+        self.method = method
+        self.url = url
         self.status_code = status_code
         self.body_text = body_text
+
+
+class CoralogixPermissionError(CoralogixHttpError):
+    """Raised on 401/403 with actionable Coralogix permission guidance."""
+
+    def __init__(
+        self,
+        method: str,
+        url: str,
+        status_code: int,
+        body_text: str,
+        *,
+        service: str,
+        required_permissions: tuple[str, ...],
+        api_key_env: str = "",
+    ):
+        perms_str = ", ".join(required_permissions)
+        key_hint = f" (key from ${api_key_env})" if api_key_env else ""
+        extra = (
+            " (for SLO threshold alerts, custom roles may also need ALERTS:SLOMGMTREADCONFIG / "
+            "ALERTS:SLOMGMTUPDATECONFIG)"
+            if service == "alerts"
+            else ""
+        )
+        msg = (
+            f"Coralogix {service} {method} {url} denied with HTTP {status_code}{key_hint}: "
+            f"grant permission(s) [{perms_str}] to the Coralogix API key{extra}. "
+            f"Response: {body_text}"
+        )
+        RuntimeError.__init__(self, msg)
+        self.method = method
+        self.url = url
+        self.status_code = status_code
+        self.body_text = body_text
+        self.service = service
+        self.required_permissions = required_permissions
+        self.api_key_env = api_key_env
+
+
+def is_no_metric_data_error(exc: CoralogixHttpError) -> bool:
+    """True when Coralogix rejected SLO creation because the underlying metric has no data yet."""
+    if isinstance(exc, CoralogixPermissionError):
+        return False
+    if exc.status_code not in (400, 404, 422):
+        return False
+    lower = exc.body_text.lower()
+    return any(phrase in lower for phrase in _NO_METRIC_DATA_PHRASES)
 
 
 @dataclass
@@ -35,6 +113,24 @@ class CoralogixAlertDef:
     properties: dict[str, Any]
     status: str = ""
     updated_time: str = ""
+
+
+@dataclass
+class CoralogixE2M:
+    """Stored Coralogix Events2Metrics v2 rule."""
+
+    id: str
+    name: str
+    raw: dict[str, Any]
+
+
+@dataclass
+class CoralogixSLO:
+    """Stored Coralogix SLO (SLOs service v1 / SLO v2)."""
+
+    id: str
+    name: str
+    raw: dict[str, Any]
 
 
 def _urllib_transport(
@@ -49,8 +145,71 @@ def _urllib_transport(
             return exc.code, exc.read()
 
 
-class CoralogixAlertsClient:
+class _CoralogixHttpBase:
+    """Shared stdlib HTTP transport, retry, and permission-error handling."""
+
+    _service_name: str = ""
+
+    def __init__(
+        self,
+        api_key: str,
+        domain: str,
+        base_path: str,
+        *,
+        transport: TransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        api_key_env: str = "",
+    ):
+        self._base_url = f"https://api.{domain}/mgmt/openapi/5{base_path}"
+        self._transport = transport or _urllib_transport
+        self._sleep = sleep_fn
+        self._api_key_env = api_key_env
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "montu-coralogix/0.8",
+        }
+
+    def _request(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> Any:
+        max_attempts = 1 if method == "POST" else _IDEMPOTENT_RETRIES
+        url = f"{self._base_url}{path}"
+        encoded = json.dumps(payload).encode() if payload is not None else None
+        for attempt in range(max_attempts):
+            try:
+                status, raw = self._transport(method, url, self._headers, encoded)
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+                if attempt < max_attempts - 1:
+                    self._sleep(2**attempt)
+                    continue
+                raise
+            if 200 <= status < 300:
+                return json.loads(raw.decode()) if raw else None
+            if (status >= 500 or status == 429) and attempt < max_attempts - 1:
+                self._sleep(2**attempt)
+                continue
+            body_text = raw.decode(errors="replace")
+            if status in (401, 403):
+                op = "read" if method == "GET" else "write"
+                perms = SERVICE_PERMISSIONS.get(self._service_name, {}).get(op, ())
+                raise CoralogixPermissionError(
+                    method,
+                    url,
+                    status,
+                    body_text,
+                    service=self._service_name,
+                    required_permissions=perms,
+                    api_key_env=self._api_key_env,
+                )
+            raise CoralogixHttpError(method, url, status, body_text)
+
+
+class CoralogixAlertsClient(_CoralogixHttpBase):
     """List, create, and replace Coralogix v3 alert definitions."""
+
+    _service_name = "alerts"
 
     def __init__(
         self,
@@ -59,16 +218,16 @@ class CoralogixAlertsClient:
         *,
         transport: TransportFn | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        api_key_env: str = "",
     ):
-        self._base_url = f"https://api.{domain}/mgmt/openapi/5/alerts/alerts/v3"
-        self._transport = transport or _urllib_transport
-        self._sleep = sleep_fn
-        self._headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "montu-coralogix/0.7",
-        }
+        super().__init__(
+            api_key,
+            domain,
+            "/alerts/alerts/v3",
+            transport=transport,
+            sleep_fn=sleep_fn,
+            api_key_env=api_key_env,
+        )
 
     def list_alerts(self, page_size: int = _PAGE_SIZE) -> list[CoralogixAlertDef]:
         """Return every accessible alert definition in the team, failing on pagination cycles."""
@@ -113,23 +272,102 @@ class CoralogixAlertsClient:
             updated_time=entry.get("updatedTime", ""),
         )
 
-    def _request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
-    ) -> Any:
-        max_attempts = 1 if method == "POST" else _IDEMPOTENT_RETRIES
-        url = f"{self._base_url}{path}"
-        encoded = json.dumps(payload).encode() if payload is not None else None
-        for attempt in range(max_attempts):
-            try:
-                status, raw = self._transport(method, url, self._headers, encoded)
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-                if attempt < max_attempts - 1:
-                    self._sleep(2**attempt)
-                    continue
-                raise
-            if 200 <= status < 300:
-                return json.loads(raw.decode()) if raw else None
-            if (status >= 500 or status == 429) and attempt < max_attempts - 1:
-                self._sleep(2**attempt)
-                continue
-            raise CoralogixHttpError(method, url, status, raw.decode(errors="replace"))
+
+class CoralogixE2MClient(_CoralogixHttpBase):
+    """List, create, replace, and delete Coralogix Events2Metrics v2 rules."""
+
+    _service_name = "events2metrics"
+
+    def __init__(
+        self,
+        api_key: str,
+        domain: str,
+        *,
+        transport: TransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        api_key_env: str = "",
+    ):
+        super().__init__(
+            api_key,
+            domain,
+            "/events2metrics/events2metrics/v2",
+            transport=transport,
+            sleep_fn=sleep_fn,
+            api_key_env=api_key_env,
+        )
+
+    def list_e2ms(self) -> list[CoralogixE2M]:
+        body = self._request("GET", "") or {}
+        return [self._parse(entry) for entry in body.get("e2m") or []]
+
+    def create_e2m(self, params: dict[str, Any]) -> CoralogixE2M:
+        """Create a new E2M rule (never retried on 5xx to prevent duplicates)."""
+        body = self._request("POST", "", params) or {}
+        return self._parse(body.get("e2m") or body)
+
+    def replace_e2m(self, e2m_id: str, e2m: dict[str, Any]) -> CoralogixE2M:
+        payload = dict(e2m)
+        payload["id"] = e2m_id
+        body = self._request("PUT", "", payload) or {}
+        return self._parse(body.get("e2m") or body)
+
+    def delete_e2m(self, e2m_id: str) -> None:
+        self._request("DELETE", f"/{urllib.parse.quote(e2m_id, safe='')}")
+
+    @staticmethod
+    def _parse(entry: dict[str, Any]) -> CoralogixE2M:
+        return CoralogixE2M(
+            id=str(entry.get("id") or ""),
+            name=str(entry.get("name") or ""),
+            raw=dict(entry),
+        )
+
+
+class CoralogixSLOsClient(_CoralogixHttpBase):
+    """List, create, replace, and delete Coralogix SLOs (SLOs service v1 / SLO v2)."""
+
+    _service_name = "slos"
+
+    def __init__(
+        self,
+        api_key: str,
+        domain: str,
+        *,
+        transport: TransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        api_key_env: str = "",
+    ):
+        super().__init__(
+            api_key,
+            domain,
+            "/slo/slos/v1",
+            transport=transport,
+            sleep_fn=sleep_fn,
+            api_key_env=api_key_env,
+        )
+
+    def list_slos(self) -> list[CoralogixSLO]:
+        body = self._request("GET", "") or {}
+        return [self._parse(entry) for entry in body.get("slos") or []]
+
+    def create_slo(self, slo: dict[str, Any]) -> CoralogixSLO:
+        """Create a new SLO (never retried on 5xx to prevent duplicates)."""
+        body = self._request("POST", "", slo) or {}
+        return self._parse(body.get("slo") or body)
+
+    def replace_slo(self, slo_id: str, slo: dict[str, Any]) -> CoralogixSLO:
+        payload = dict(slo)
+        payload["id"] = slo_id
+        body = self._request("PUT", "", payload) or {}
+        return self._parse(body.get("slo") or body)
+
+    def delete_slo(self, slo_id: str) -> None:
+        self._request("DELETE", f"/{urllib.parse.quote(slo_id, safe='')}")
+
+    @staticmethod
+    def _parse(entry: dict[str, Any]) -> CoralogixSLO:
+        return CoralogixSLO(
+            id=str(entry.get("id") or ""),
+            name=str(entry.get("name") or ""),
+            raw=dict(entry),
+        )

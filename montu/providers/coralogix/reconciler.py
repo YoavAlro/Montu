@@ -338,6 +338,9 @@ def _normalize_simple_filter(lf: dict[str, Any]) -> None:
         return
     sf["luceneQuery"] = sf.get("luceneQuery") or ""
     label_filters = sf.setdefault("labelFilters", {})
+    for field in ("env", "serviceName"):
+        if label_filters.get(field) == []:
+            del label_filters[field]
     label_filters["applicationName"] = list(label_filters.get("applicationName") or [])
     label_filters["severities"] = list(label_filters.get("severities") or [])
     subs = list(label_filters.get("subsystemName") or [])
@@ -371,6 +374,9 @@ def canonicalize_e2m(raw: dict[str, Any]) -> dict[str, Any]:
     )
     lq = norm.get("logsQuery")
     if isinstance(lq, dict):
+        for field in ("envFilters", "servicenameFilters"):
+            if lq.get(field) == []:
+                del lq[field]
         if not lq.get("alias"):
             lq.pop("alias", None)
         lq["lucene"] = str(lq.get("lucene") or "")
